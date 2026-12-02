@@ -7,6 +7,12 @@ returned catalog lets a responder pre-compute exactly which body ranges a
 batch of instruction addresses will need (``PackedSymbolLookup.dependencies``)
 and then resolve the batch inside a byte quota (``PackedSymbolLookup.resolve``).
 
+``protect_archive`` stores one such build across three independently
+offline-able volume files plus a separate binary layout carrying per-range
+recovery paths; ``ProtectedSymbolLookup`` validates that binding and resolves
+a batch against per-volume readers and byte quotas while maximizing delivered
+frames under the any-one-volume-offline guarantee.
+
 ``diagnose_capture`` attributes one same-process capture batch whose mapping
 records and sampled frames were collected by different collectors.  Clock
 domains carry one shared integer offset chosen from a closed range; mapping
@@ -20,9 +26,11 @@ lookup entry points.
 import bisect
 import hashlib
 import heapq
+import itertools
 import json
 import os
 import re
+import shutil
 import struct
 import tempfile
 from collections import defaultdict
@@ -47,6 +55,20 @@ _MAX_REQUESTS = 12
 _MAX_MAX_BYTES = 192 << 10
 _MAX_U64 = (1 << 64) - 1
 _HEADROOM = 2 << 20
+
+_PROTECT_MAGIC = b'SYMPROT1'
+_PROTECT_VERSION = 1
+_MAX_LAYOUT_BYTES = 2 << 20
+_PROTECT_VOLUMES = 3
+_PROTECT_MAX_PATHS = 3
+_PROTECT_MAX_PATH_FRAGS = 2
+_PROTECT_HEADER = struct.Struct('>8sHH32sII')   # magic, version, build len,
+                                                # catalog sha256, n_ranges,
+                                                # n_fragments
+_PROTECT_VOLUME_LEN = struct.Struct('>Q')
+_PROTECT_FRAGMENT = struct.Struct('>BQH32s')     # volume, offset, count, digest
+_PROTECT_U8 = struct.Struct('>B')
+_PROTECT_U16 = struct.Struct('>H')
 
 _BUILD_RE = re.compile('[A-Za-z0-9_-]+')
 _CATALOG_HEADER = struct.Struct('>8sIHHII')          # magic, version, build len,
@@ -653,6 +675,734 @@ def _record_name(payload, record):
             return name
         position += length
     return None
+
+
+# --------------------------------------------------------------------------
+# Three-volume protected archive
+#
+# ``protect_archive`` turns one ``pack_export`` build (catalog plus its body)
+# into three independently offline-able volume files and a small binary
+# *layout* returned to the caller.  Each logical range is stored with a
+# rotated two-half gadget: a cut P|S of the range is kept as one fragment on
+# a "prefix home" volume and one on a "suffix home" volume, while a third
+# "double home" volume keeps copies of both halves.  The three pair paths
+# (homes (a,b), (a,d), (d,b)) therefore let the range be reconstructed from
+# any two surviving volumes.  Per range the three volume loads are a
+# permutation of ``(len, ceil(len/2), floor(len/2))``; a deterministic
+# descending-length greedy balances the three files inside the mandated
+# ``ceil(2*(N+L)/3)`` per-file cap while total fragment bytes stay at ``2N``.
+# Length-1 ranges use two replicated single-byte fragments and two paths.
+# The layout records declared volume lengths, every physical fragment's
+# SHA-256, and the 1-3 paths of each logical range.  ``ProtectedSymbolLookup``
+# only parses the catalog and layout; readers are supplied per resolve batch.
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class _ProtectedLayout:
+    volume_lengths: tuple
+    fragments: tuple          # ((volume, offset, count, digest), ...)
+    range_routes: tuple       # per range: tuple of paths; path = ((v,o,c), ...)
+    range_path_fids: tuple   # per range: tuple of paths; path = (fid, ...)
+
+
+def _protect_contributions(length):
+    """Per-volume fragment bytes one range adds to the three files."""
+    if length == 1:
+        return (1, 1, 0)
+    prefix = length // 2
+    suffix = length - prefix
+    return (length, suffix, prefix)
+
+
+def _protect_place(lengths):
+    """Choose a volume-load permutation per range.
+
+    Ranges are scheduled longest-first; each range's three contribution
+    values are paired descending with the currently least-loaded volumes.
+    Returns ``perm_by_range[h][volume] = bytes placed on that volume`` and
+    the resulting total loads.
+    """
+    count = len(lengths)
+    loads = [0, 0, 0]
+    perm_by_range = [None] * count
+    order = sorted(range(count), key=lambda h: (-lengths[h], h))
+    for holder in order:
+        values = sorted(_protect_contributions(lengths[holder]), reverse=True)
+        volume_order = sorted(range(_PROTECT_VOLUMES),
+                              key=lambda volume: (loads[volume], volume))
+        permutation = [0, 0, 0]
+        for value, volume in zip(values, volume_order):
+            permutation[volume] = value
+            loads[volume] += value
+        perm_by_range[holder] = permutation
+    return perm_by_range, tuple(loads)
+
+
+def _protect_repair(lengths, perm_by_range, loads, cap):
+    """Coordinate-descent safety net if the greedy ever misses the cap.
+
+    Mutates ``perm_by_range`` in place to the improved permutations and
+    returns the resulting total loads.
+    """
+    current = [tuple(perm) for perm in perm_by_range]
+    loads = list(loads)
+    for _pass in range(64):
+        if max(loads) <= cap:
+            for holder, perm in enumerate(current):
+                perm_by_range[holder] = list(perm)
+            return tuple(loads)
+        improved = False
+        for holder, length in enumerate(lengths):
+            candidates = set(itertools.permutations(
+                _protect_contributions(length)))
+            best_perm = current[holder]
+            best_key = (max(loads), tuple(sorted(loads)))
+            for perm in candidates:
+                new_loads = [loads[v] - current[holder][v] + perm[v]
+                            for v in range(_PROTECT_VOLUMES)]
+                key = (max(new_loads), tuple(sorted(new_loads)))
+                if key < best_key:
+                    best_key = key
+                    best_perm = perm
+            if best_perm != current[holder]:
+                for v in range(_PROTECT_VOLUMES):
+                    loads[v] += best_perm[v] - current[holder][v]
+                current[holder] = best_perm
+                improved = True
+        if not improved:
+            break
+    for holder, perm in enumerate(current):
+        perm_by_range[holder] = list(perm)
+    return tuple(loads)
+
+
+def _build_protected_layout(build, catalog_bytes, catalog, body):
+    """Validate the source body and construct layout bytes + volume bytes."""
+    lengths = catalog.lengths
+    body_length = len(body)
+
+    # The pack_export body is the exact concatenation of the catalog ranges;
+    # this verifies source length, tiling and every per-range digest.
+    cursor = 0
+    for holder, (offset, length, digest) in enumerate(
+            zip(catalog.offsets, lengths, catalog.digests)):
+        if offset != cursor:
+            raise ValueError('catalog ranges are not contiguous in the body')
+        if not 1 <= length <= _MAX_RANGE_BYTES:
+            raise ValueError('invalid logical range length')
+        if cursor + length > body_length:
+            raise ValueError('source body is shorter than its catalog ranges')
+        chunk = body[cursor:cursor + length]
+        if hashlib.sha256(chunk).digest() != digest:
+            raise ValueError('logical range digest mismatch in source body')
+        cursor += length
+    if cursor != body_length:
+        raise ValueError('source body length does not match the catalog')
+
+    total_n = body_length
+    longest = max(lengths, default=0)
+    per_file_cap = (2 * (total_n + longest) + 2) // 3
+
+    perm_by_range, loads = _protect_place(lengths)
+    if sum(loads) != 2 * total_n or max(loads) > per_file_cap:
+        loads = _protect_repair(lengths, perm_by_range, loads, per_file_cap)
+        if sum(loads) != 2 * total_n or max(loads) > per_file_cap:
+            raise ValueError('archive cannot satisfy the volume size bounds')
+
+    buffers = [bytearray() for _ in range(_PROTECT_VOLUMES)]
+    fragments = []          # (volume, offset, count, digest)
+    range_path_fids = []
+
+    def add_fragment(volume, data):
+        offset = len(buffers[volume])
+        buffers[volume] += data
+        fid = len(fragments)
+        fragments.append((volume, offset, len(data),
+                           hashlib.sha256(bytes(data)).digest()))
+        return fid
+
+    cursor = 0
+    for holder, length in enumerate(lengths):
+        data = body[cursor:cursor + length]
+        cursor += length
+        permutation = perm_by_range[holder]
+
+        if length == 1:
+            homes = sorted(v for v in range(_PROTECT_VOLUMES)
+                           if permutation[v] == 1)
+            if len(homes) != 2:
+                raise ValueError('invalid small-range placement')
+            fids = [add_fragment(home, data) for home in homes]
+            # Two distinct single-fragment paths; either replica recovers
+            # the byte and each survives the other's volume going offline.
+            paths = ((fids[0],), (fids[1],))
+            range_path_fids.append(paths)
+            continue
+
+        prefix_len = length // 2
+        suffix_len = length - prefix_len
+        doubled = next(v for v in range(_PROTECT_VOLUMES)
+                       if permutation[v] == length)
+        others = [v for v in range(_PROTECT_VOLUMES) if v != doubled]
+        first, second = others
+        # Map the prefix (length prefix_len) and suffix (suffix_len) homes
+        # onto the volumes the balancing pass assigned those contributions.
+        if permutation[first] == prefix_len and \
+                permutation[second] == suffix_len:
+            prefix_home, suffix_home = first, second
+        elif permutation[first] == suffix_len and \
+                permutation[second] == prefix_len:
+            prefix_home, suffix_home = second, first
+        else:
+            # Equal halves: either orientation has identical load.
+            prefix_home, suffix_home = first, second
+
+        prefix = data[:prefix_len]
+        suffix = data[prefix_len:]
+        f_prefix_home = add_fragment(prefix_home, prefix)
+        f_suffix_home = add_fragment(suffix_home, suffix)
+        f_prefix_double = add_fragment(doubled, prefix)
+        f_suffix_double = add_fragment(doubled, suffix)
+
+        # Ordered so concatenating the fragments in path order yields the
+        # exact logical range bytes.  The three paths cover all three
+        # volume pairs, guaranteeing recovery after any single outage.
+        path_ab = (f_prefix_home, f_suffix_home)
+        path_ad = (f_prefix_home, f_suffix_double)
+        path_db = (f_prefix_double, f_suffix_home)
+        range_path_fids.append((path_ab, path_ad, path_db))
+
+    volume_lengths = tuple(len(buffer) for buffer in buffers)
+    if volume_lengths != loads:
+        raise ValueError('internal volume accounting error')
+    if any(size > per_file_cap for size in volume_lengths):
+        raise ValueError('volume file exceeds the per-file size bound')
+    if sum(volume_lengths) > 2 * total_n:
+        raise ValueError('volume total exceeds the 2N size bound')
+
+    build_bytes = build.encode('ascii')
+    header = _PROTECT_HEADER.pack(
+        _PROTECT_MAGIC, _PROTECT_VERSION, len(build_bytes),
+        hashlib.sha256(catalog_bytes).digest(), len(lengths), len(fragments))
+    layout = bytearray(header)
+    layout += build_bytes
+    for size in volume_lengths:
+        layout += _PROTECT_VOLUME_LEN.pack(size)
+    for volume, offset, count, digest in fragments:
+        layout += _PROTECT_FRAGMENT.pack(volume, offset, count, digest)
+    for paths in range_path_fids:
+        layout += _PROTECT_U8.pack(len(paths))
+        for path in paths:
+            layout += _PROTECT_U8.pack(len(path))
+            for fid in path:
+                layout += _PROTECT_U16.pack(fid)
+    layout = bytes(layout)
+    if len(layout) > _MAX_LAYOUT_BYTES:
+        raise ValueError('protected layout exceeds 2 MiB')
+    return layout, tuple(bytes(buffer) for buffer in buffers)
+
+
+def protect_archive(build, catalog, body, destination):
+    """Store one pack_export build's ranges across three offline-able volumes.
+
+    ``catalog`` is the catalog bytes returned by ``pack_export`` for this
+    exact build, and ``body`` is the local body path that produced it.
+    ``destination`` is a not-yet-existing directory whose parent exists; on
+    success it contains ``volume-0.bin``, ``volume-1.bin`` and
+    ``volume-2.bin`` and the return value is the layout bytes the caller
+    saves separately (at most 2 MiB).  Invalid build/catalog/body content
+    raises ``ValueError``; local I/O errors propagate as ``OSError``.  A
+    pre-existing destination raises ``ValueError`` and is left untouched;
+    on any failure after creating the directory it is removed together with
+    this call's temporary data.  Callers must not write the same target
+    concurrently.
+    """
+    _require_build(build)
+    if not isinstance(catalog, (bytes, bytearray, memoryview)):
+        raise ValueError('invalid symbol catalog')
+    catalog_bytes = bytes(catalog)
+    parsed_catalog = _parse_catalog(catalog_bytes, build)
+    if parsed_catalog is None:
+        raise ValueError('invalid symbol catalog or build mismatch')
+
+    body_path = Path(body)
+    body_bytes = body_path.read_bytes()  # local I/O errors stay OSError
+
+    layout, volumes = _build_protected_layout(
+        build, catalog_bytes, parsed_catalog, body_bytes)
+
+    destination_path = Path(destination)
+    if destination_path.exists() or destination_path.is_symlink():
+        raise ValueError('protected archive destination already exists')
+
+    try:
+        destination_path.mkdir()
+    except FileExistsError as exc:
+        raise ValueError('protected archive destination already exists') from exc
+
+    try:
+        for volume in range(_PROTECT_VOLUMES):
+            final_path = destination_path / ('volume-%d.bin' % volume)
+            handle, temporary = tempfile.mkstemp(
+                prefix='.volume-', suffix='.tmp', dir=str(destination_path))
+            try:
+                with os.fdopen(handle, 'wb') as stream:
+                    stream.write(volumes[volume])
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, str(final_path))
+            except BaseException:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+                raise
+        try:
+            directory_fd = os.open(str(destination_path), os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except OSError:
+            pass
+    except BaseException:
+        shutil.rmtree(str(destination_path), ignore_errors=True)
+        raise
+    return layout
+
+
+def _parse_protected_layout(raw, build, catalog_bytes, catalog):
+    """Parse and fully validate a protected layout (no volume reads)."""
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        raise ValueError('invalid protected layout')
+    data = bytes(raw)
+    if len(data) > _MAX_LAYOUT_BYTES:
+        raise ValueError('protected layout exceeds 2 MiB')
+
+    position = 0
+
+    def take(size, what):
+        nonlocal position
+        if position + size > len(data):
+            raise ValueError('truncated protected layout: ' + what)
+        chunk = data[position:position + size]
+        position += size
+        return chunk
+
+    try:
+        magic, version, build_len, catalog_digest, n_ranges, n_fragments = \
+            _PROTECT_HEADER.unpack(take(_PROTECT_HEADER.size, 'header'))
+    except struct.error as exc:
+        raise ValueError('invalid protected layout header') from exc
+    if magic != _PROTECT_MAGIC or version != _PROTECT_VERSION:
+        raise ValueError('bad protected layout magic or version')
+    if build_len > _MAX_BUILD_LEN or n_ranges > _MAX_RANGES \
+            or n_fragments > n_ranges * 8 + 8:
+        raise ValueError('protected layout header fields out of range')
+    try:
+        stored_build = take(build_len, 'build').decode('ascii')
+    except UnicodeDecodeError as exc:
+        raise ValueError('invalid protected layout build identity') from exc
+    if not _valid_build(stored_build) or stored_build != build:
+        raise ValueError('protected layout build mismatch')
+    if catalog_digest != hashlib.sha256(catalog_bytes).digest():
+        raise ValueError('protected layout is not bound to this catalog')
+    if n_ranges != len(catalog.lengths):
+        raise ValueError('protected layout range count does not match catalog')
+
+    volume_lengths = []
+    for _ in range(_PROTECT_VOLUMES):
+        volume_lengths.append(_PROTECT_VOLUME_LEN.unpack(
+            take(_PROTECT_VOLUME_LEN.size, 'volume length'))[0])
+
+    fragments = []
+    for _ in range(n_fragments):
+        try:
+            volume, offset, count, digest = _PROTECT_FRAGMENT.unpack(
+                take(_PROTECT_FRAGMENT.size, 'fragment'))
+        except struct.error as exc:
+            raise ValueError('invalid protected layout fragment') from exc
+        if volume not in (0, 1, 2):
+            raise ValueError('fragment volume must be 0, 1 or 2')
+        if not 1 <= count <= _MAX_RANGE_BYTES:
+            raise ValueError('fragment length out of range')
+        if offset < 0 or offset + count > volume_lengths[volume]:
+            raise ValueError('fragment crosses its declared volume boundary')
+        fragments.append((volume, offset, count, digest))
+
+    range_path_fids = []
+    range_routes = []
+    for holder in range(n_ranges):
+        n_paths = _PROTECT_U8.unpack(take(1, 'path count'))[0]
+        if not 1 <= n_paths <= _PROTECT_MAX_PATHS:
+            raise ValueError('each logical range needs 1..3 paths')
+        paths_fids = []
+        routes = []
+        seen_identities = set()
+        for _ in range(n_paths):
+            n_frags = _PROTECT_U8.unpack(take(1, 'path fragment count'))[0]
+            if not 1 <= n_frags <= _PROTECT_MAX_PATH_FRAGS:
+                raise ValueError('each path needs 1..2 fragments')
+            fids = []
+            identities = []
+            volumes_seen = set()
+            total_bytes = 0
+            for _ in range(n_frags):
+                fid = _PROTECT_U16.unpack(take(2, 'fragment id'))[0]
+                if fid >= n_fragments:
+                    raise ValueError('path references an unknown fragment')
+                fids.append(fid)
+                volume, offset, count, _digest = fragments[fid]
+                identities.append((volume, offset, count))
+                if volume in volumes_seen:
+                    raise ValueError('a path must use distinct volumes')
+                volumes_seen.add(volume)
+                total_bytes += count
+            length = catalog.lengths[holder]
+            if total_bytes != length and total_bytes != length + 1:
+                raise ValueError('path byte total must equal range length or '
+                                 'one more')
+            identity_tuple = tuple(identities)
+            if identity_tuple in seen_identities:
+                raise ValueError('paths of a range must be distinct')
+            seen_identities.add(identity_tuple)
+            paths_fids.append(tuple(fids))
+            routes.append(identity_tuple)
+        range_path_fids.append(tuple(paths_fids))
+        range_routes.append(tuple(routes))
+
+    if position != len(data):
+        raise ValueError('protected layout has trailing bytes')
+
+    # No two distinct fragments on one volume may overlap (half-open).
+    for volume in range(_PROTECT_VOLUMES):
+        intervals = sorted(
+            (offset, offset + count, fid)
+            for fid, (vol, offset, count, _digest) in enumerate(fragments)
+            if vol == volume)
+        previous_end = -1
+        for start, end, _fid in intervals:
+            if start < previous_end:
+                raise ValueError('fragments overlap on a volume')
+            if end > volume_lengths[volume]:
+                raise ValueError('fragment crosses its volume boundary')
+            previous_end = end
+
+    # Any single declared volume may be offline: every range must keep a
+    # path built only from the other two volumes.
+    for holder, paths in enumerate(range_path_fids):
+        for offline_volume in range(_PROTECT_VOLUMES):
+            if not any(all(fragments[fid][0] != offline_volume
+                           for fid in path) for path in paths):
+                raise ValueError(
+                    'range %d has no recovery path without volume %d'
+                    % (holder, offline_volume))
+
+    return _ProtectedLayout(tuple(volume_lengths), tuple(fragments),
+                           tuple(range_routes), tuple(range_path_fids))
+
+
+class ProtectedSymbolLookup:
+    """Query a three-volume protected archive without reading volumes.
+
+    Construction validates the build/catalog binding, the layout structure,
+    fragment boundaries and overlaps, and the single-volume-offline
+    guarantee.  ``routes`` only inspects the catalog and layout; ``resolve``
+    plans the batch against per-volume readers and byte quotas before any
+    reader call.
+    """
+
+    def __init__(self, build, catalog, layout):
+        build = _require_build(build)
+        if not isinstance(catalog, (bytes, bytearray, memoryview)):
+            raise ValueError('invalid symbol catalog')
+        catalog_bytes = bytes(catalog)
+        parsed_catalog = _parse_catalog(catalog_bytes, build)
+        if parsed_catalog is None:
+            raise ValueError('invalid symbol catalog or build mismatch')
+        self._build = build
+        self._catalog = parsed_catalog
+        self._layout = _parse_protected_layout(
+            layout, build, catalog_bytes, parsed_catalog)
+        self._fragment_digests = {
+            (volume, offset, count): digest
+            for volume, offset, count, digest in self._layout.fragments}
+
+    @property
+    def volume_lengths(self):
+        return self._layout.volume_lengths
+
+    def routes(self, image_offset):
+        """Return the published recovery paths for the range at an offset.
+
+        Each path is a tuple of complete fragment identities
+        ``(volume, offset, count)`` in reconstruction order.  A catalog
+        gap (no symbol covers the offset) returns ``()``.  This method never
+        reads a volume.
+        """
+        _require_u64(image_offset, 'image offset')
+        located = self._catalog.locate(image_offset)
+        if located is None:
+            return ()
+        holder = located[0]
+        return self._layout.range_routes[holder]
+
+    @staticmethod
+    def _validate_readers(readers):
+        if not isinstance(readers, (list, tuple)) or len(readers) != 3:
+            raise ValueError('readers must be a 3-element sequence')
+        validated = []
+        for reader in readers:
+            if reader is not None and not callable(reader):
+                raise ValueError('each reader must be callable or None')
+            validated.append(reader)
+        return tuple(validated)
+
+    @staticmethod
+    def _validate_byte_limits(byte_limits):
+        if not isinstance(byte_limits, (list, tuple)) or \
+                len(byte_limits) != 3:
+            raise ValueError('byte_limits must be a 3-element sequence')
+        limits = []
+        for limit in byte_limits:
+            if type(limit) is not int or not 0 <= limit <= _MAX_MAX_BYTES:
+                raise ValueError('each byte limit must be an integer in '
+                                 '0..192 KiB (booleans are rejected)')
+            limits.append(limit)
+        return tuple(limits)
+
+    @staticmethod
+    def _validate_protected_requests(requests):
+        if not isinstance(requests, (list, tuple)) or \
+                not 1 <= len(requests) <= _MAX_REQUESTS:
+            raise ValueError('requests must contain 1..12 rows')
+        asks = []
+        for request in requests:
+            if not isinstance(request, (list, tuple)) or len(request) != 2:
+                raise ValueError('invalid request row')
+            image_offset, critical = request
+            _require_u64(image_offset, 'image offset')
+            if not isinstance(critical, bool):
+                raise ValueError('critical flag must be a boolean')
+            asks.append((image_offset, critical))
+        return tuple(asks)
+
+    def resolve(self, requests, *, readers, byte_limits):
+        asks = self._validate_protected_requests(requests)
+        reader_tuple = self._validate_readers(readers)
+        limits = self._validate_byte_limits(byte_limits)
+        # No reader is touched until the whole batch and all parameters are
+        # validated and the reservation is decided.
+        catalog = self._catalog
+        n_positions = len(asks)
+
+        classifications = []
+        candidates = []
+        for position, (image_offset, critical) in enumerate(asks):
+            located = catalog.locate(image_offset)
+            if located is None:
+                classifications.append(('gap', None))
+                continue
+            holder, record, symbol_start = located
+            all_paths = self._layout.range_routes[holder]
+            online_paths = tuple(
+                path for path in all_paths
+                if all(reader_tuple[identity[0]] is not None
+                       for identity in path))
+            if not online_paths:
+                classifications.append(('unavailable', None))
+                continue
+            candidate = {
+                'position': position,
+                'critical': critical,
+                'image_offset': image_offset,
+                'symbol_start': symbol_start,
+                'holder': holder,
+                'record': record,
+                'paths': online_paths,
+            }
+            classifications.append(('candidate', candidate))
+            candidates.append(candidate)
+
+        chosen_mask, chosen_allocation = self._plan(
+            candidates, n_positions, limits)
+
+        selected_positions = {
+            candidate['position']
+            for index, candidate in enumerate(candidates)
+            if (chosen_mask >> index) & 1}
+        chosen_path_by_holder = chosen_allocation
+
+        # Read the selected allocation.  Each unique fragment is requested
+        # at most once per batch; a failed fragment only fails the ranges
+        # that depend on it, and the rest of the batch continues.
+        payload_by_holder = {}
+        fetched = {}
+        # Read selected ranges in first-request-appearance order.
+        ordered_holders = []
+        for candidate in candidates:
+            holder = candidate['holder']
+            if holder in chosen_path_by_holder and holder not in ordered_holders:
+                ordered_holders.append(holder)
+
+        for holder in ordered_holders:
+            path = chosen_path_by_holder[holder]
+            pieces = []
+            range_ok = True
+            for identity in path:
+                if identity in fetched:
+                    data = fetched[identity]
+                else:
+                    data = self._read_fragment(identity,
+                                               reader_tuple[identity[0]])
+                    fetched[identity] = data
+                if data is None:
+                    range_ok = False
+                    break  # no need for the rest of this range's path
+                pieces.append(data)
+            if not range_ok:
+                payload_by_holder[holder] = None
+                continue
+            assembled = b''.join(pieces)
+            payload_by_holder[holder] = self._verify_range(holder, assembled)
+
+        results = [None] * n_positions
+        for position, (kind, candidate) in enumerate(classifications):
+            image_offset = asks[position][0]
+            if kind == 'gap':
+                results[position] = ('symbol gap', '', 0)
+                continue
+            if kind == 'unavailable':
+                results[position] = ('symbols unavailable', '', 0)
+                continue
+            if position not in selected_positions:
+                results[position] = ('over budget', '', 0)
+                continue
+            payload = payload_by_holder.get(candidate['holder'])
+            if payload is None:
+                results[position] = ('symbols unavailable', '', 0)
+                continue
+            name = _record_name(payload, candidate['record'])
+            if name is None:
+                results[position] = ('symbols unavailable', '', 0)
+                continue
+            displacement = image_offset - candidate['symbol_start']
+            results[position] = ('resolved', name, displacement)
+        return tuple(results)
+
+    def _read_fragment(self, identity, reader):
+        _volume, offset, count = identity
+        try:
+            data = reader(offset, count)
+        except Exception:
+            return None
+        if not isinstance(data, (bytes, bytearray)) or len(data) != count:
+            return None
+        if hashlib.sha256(bytes(data)).digest() != \
+                self._fragment_digests[identity]:
+            return None
+        return bytes(data)
+
+    def _verify_range(self, holder, assembled):
+        digest = self._catalog.digests[holder]
+        length = self._catalog.lengths[holder]
+        if len(assembled) == length:
+            candidates = (assembled,)
+        elif len(assembled) == length + 1:
+            # Layouts produced here are exact-length; this only honours the
+            # allowed one-extra-byte path form by trying either trim.
+            candidates = (assembled[:length], assembled[1:])
+        else:
+            return None
+        for candidate in candidates:
+            if hashlib.sha256(candidate).digest() == digest:
+                return candidate
+        return None
+
+    def _plan(self, candidates, n_positions, limits):
+        """Choose the optimal frame mask and path allocation.
+
+        Masks over the candidate frames are ordered by the mandated
+        objective (critical count, total count, earliest request bits);
+        for each mask the feasible path assignments of its selected ranges
+        are searched and the cheapest/lex-smallest allocation is kept.  The
+        first mask with any feasible allocation wins, so all decisions are
+        fixed before the first reader call.
+        """
+        candidate_count = len(candidates)
+        masks = []
+        for mask in range(1 << candidate_count):
+            critical = 0
+            bits = [0] * n_positions
+            for index, candidate in enumerate(candidates):
+                if (mask >> index) & 1:
+                    critical += 1 if candidate['critical'] else 0
+                    bits[candidate['position']] = 1
+            total = sum(bits)
+            masks.append(((critical, total, tuple(bits)), mask))
+        masks.sort(key=lambda item: item[0], reverse=True)
+
+        for _key, mask in masks:
+            selected_indexes = [index for index in range(candidate_count)
+                                if (mask >> index) & 1]
+            if not selected_indexes:
+                return mask, {}
+            # Selected logical ranges in first-request-appearance order.
+            holder_order = []
+            holder_paths = {}
+            for index in selected_indexes:
+                holder = candidates[index]['holder']
+                if holder not in holder_paths:
+                    holder_order.append(holder)
+                    holder_paths[holder] = candidates[index]['paths']
+            allocation = self._best_allocation(holder_order, holder_paths,
+                                               limits)
+            if allocation is not None:
+                return mask, allocation
+        return 0, {}
+
+    @staticmethod
+    def _best_allocation(holder_order, holder_paths, limits):
+        """Return ``{holder: path}`` for the best feasible assignment.
+
+        Allocations are compared by ``(union physical byte total, sorted
+        complete fragment identity tuple)`` lexicographically smallest.
+        """
+        best_key = None
+        best_choice = None
+        choice = {}
+        ledger = [0, 0, 0]
+        seen = set()
+
+        def search(depth):
+            nonlocal best_key, best_choice
+            if depth == len(holder_order):
+                if any(ledger[v] > limits[v] for v in range(3)):
+                    return
+                key = (sum(ledger), tuple(sorted(seen)))
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_choice = dict(choice)
+                return
+            holder = holder_order[depth]
+            for path in holder_paths[holder]:
+                added = []
+                for identity in path:
+                    if identity not in seen:
+                        seen.add(identity)
+                        ledger[identity[0]] += identity[2]
+                        added.append(identity)
+                choice[holder] = path
+                # Quotas only shrink as more fragments are added.
+                if all(ledger[v] <= limits[v] for v in range(3)):
+                    search(depth + 1)
+                del choice[holder]
+                for identity in added:
+                    seen.discard(identity)
+                    ledger[identity[0]] -= identity[2]
+
+        search(0)
+        return best_choice
 
 
 # --------------------------------------------------------------------------

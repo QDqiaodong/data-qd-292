@@ -54,6 +54,80 @@ for frame in frames:
 
 `dependencies()` returning `None` marks a missing build (its frames become `symbols unavailable`); `()` marks a catalog-proved gap (`symbol gap`), which is returned even at zero budget.
 
+## Three independent volumes with per-volume quotas
+
+`protect_archive(build, catalog, body, destination) -> bytes` stores one `pack_export` build across three volume files in a new directory `destination` (parent must exist, target must not exist): it writes `volume-0.bin`, `volume-1.bin` and `volume-2.bin` and returns the **layout bytes** (at most 2 MiB), which the caller saves separately and which bind the build and the exact catalog. The catalog and layout can be kept away from the volumes; reopening needs neither the original body nor the export JSON.
+
+Each logical range is encoded with three distinct pair paths (each path uses 1–2 complete fragments on two different volumes, totaling the range length), so any one volume may be offline and every range still has a path on the other two. A deterministic balanced placement keeps the sum of the three file lengths at most `2*N` and every file at most `ceil(2*(N+L)/3)` (`N` = body length, `L` = longest logical range). The layout records the declared volume lengths, every physical fragment's SHA-256 and the published paths; fragments on one volume never overlap. Source length, contiguous range tiling and every range digest are verified while storing; bad content/catalog/layout raises `ValueError`, local I/O errors stay `OSError`, and a failed/new-target attempt leaves no directory behind (an existing target is rejected and untouched).
+
+`ProtectedSymbolLookup(build, catalog, layout)` validates the binding, declared boundaries, path structure, overlaps and the single-volume-offline guarantee at construction; it never reads a volume.
+
+* `routes(image_offset)` returns the published recovery paths for the containing logical range as tuples of complete fragment identities `(volume, offset, count)` in reconstruction order, or `()` for a catalog-proved gap.
+* `resolve(requests, *, readers, byte_limits)` takes 1–12 `(image_offset, critical)` rows (positions are frame identity; booleans are required for `critical`, and integer quotas reject booleans). `readers`/`byte_limits` are three elements by volume; a reader is `read_at(offset, count)` or `None` (that volume declared offline); each quota is an integer in 0–192 KiB and is supplied even for an offline volume. All inputs are validated and the optimal reservation is decided before any reader call. The planner maximizes selected critical frames, then selected frames, then earliest request positions, and among equal sets minimizes union physical bytes then the lexicographically smallest sorted fragment-identity tuple; per-volume quotas count the merged unique fragments. It then reads each selected fragment at most once (failures are billed and isolated to the ranges depending on that fragment) and returns `(status, symbol, displacement)` tuples in request order. `resolved` carries the exact name and offset-to-symbol displacement; `symbol gap` (catalog hole), `symbols unavailable` (no fully-online path or a read/digest failure) and `over budget` (had an online path but lost the reservation) carry empty name and zero displacement.
+
+The full acceptance walkthrough (three real 15,903-byte ranges, both quota groups with independent `routes()` enumeration, the order tie-break, the three fragment fault modes and ledgers, the empty and 65,536-symbol archives, mismatch/validation checks) is `python3 -B protected_demo.py`; the runnable test suite is `python3 -B -m unittest test_protected`.
+
+### Minimal runnable example: recover from two volumes
+
+```python
+import json
+import tempfile
+from pathlib import Path
+
+from symbols import ProtectedSymbolLookup, pack_export, protect_archive
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    build = 'demo-three-vol'
+
+    # Synthetic export produced by the same pack_export contract.
+    export = root / 'export.json'
+    body = root / 'build.body'
+    export.write_text(json.dumps({'build': build, 'symbols': [
+        [0, 16, 'decode'], [100, 120, 'encode']]}), encoding='utf-8')
+    catalog = pack_export(build, export, body)          # save the catalog
+    volumes = root / 'volumes'
+    layout = protect_archive(build, catalog, body, volumes)  # save the layout
+
+    # The caller owns mounting/distribution.  A reader reads one volume file;
+    # pass None for a volume that is declared offline for this batch.
+    def volume_reader(volume):
+        data = (volumes / f'volume-{volume}.bin').read_bytes()
+        return lambda offset, count: data[offset:offset + count]
+
+    lookup = ProtectedSymbolLookup(build, catalog, layout)
+    requests = [(5, True), (105, False), (999, False)]  # two symbols + a hole
+
+    # Volume 2 offline: each range still has a path on volumes 0 and 1.
+    frames = lookup.resolve(
+        requests,
+        readers=[volume_reader(0), volume_reader(1), None],
+        byte_limits=(192 * 1024, 192 * 1024, 0))
+    for request, frame in zip(requests, frames):
+        print(request, frame)
+    # (5, ('resolved', 'decode', 5))
+    # (105, ('resolved', 'encode', 5))
+    # (999, ('symbol gap', '', 0))
+
+    # Quotas smaller than any complete fragment: symbol frames are
+    # 'over budget' and no reader is called; the catalog hole stays a gap.
+    tight = lookup.resolve(
+        requests,
+        readers=[volume_reader(0), volume_reader(1), None],
+        byte_limits=(1, 1, 0))
+    print([frame[0] for frame in tight])
+    # ['over budget', 'over budget', 'symbol gap']
+
+    # Only one volume survives: every published path spans two volumes, so
+    # there is no fully-online path -> 'symbols unavailable' (not a gap).
+    degraded = lookup.resolve(
+        requests,
+        readers=[volume_reader(0), None, None],
+        byte_limits=(192 * 1024, 0, 0))
+    print([frame[0] for frame in degraded])
+    # ['symbols unavailable', 'symbols unavailable', 'symbol gap']
+```
+
 ## Capture diagnosis under clock uncertainty
 
 `diagnose_capture(clock_bounds, observations, samples, *, pairs=())` attributes one batch of records from the *same* process capture. The mapping records and the sampled crash frames may have been collected by different collectors, so a frame's reference time is its sample tick plus one shared clock-domain offset chosen from a closed integer range. It needs no symbol names and never touches the legacy lookup interfaces.
@@ -148,6 +222,7 @@ python3 -m venv .venv
 .venv/bin/python -m pip check
 .venv/bin/python -B -m unittest -v
 .venv/bin/python -B demo.py
+.venv/bin/python -B protected_demo.py
 .venv/bin/python -B diagnose_demo.py
 .venv/bin/python -B bench_diagnose.py
 ```
