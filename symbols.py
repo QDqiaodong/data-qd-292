@@ -6,14 +6,26 @@ whose *body* is split into a small number of verified byte ranges.  The
 returned catalog lets a responder pre-compute exactly which body ranges a
 batch of instruction addresses will need (``PackedSymbolLookup.dependencies``)
 and then resolve the batch inside a byte quota (``PackedSymbolLookup.resolve``).
+
+``diagnose_capture`` attributes one same-process capture batch whose mapping
+records and sampled frames were collected by different collectors.  Clock
+domains carry one shared integer offset chosen from a closed range; mapping
+evidence is spacetime boxes with half-open time/address intervals plus
+explicit unmapped markers.  It returns per-frame candidate locations and
+unknown/unmapped flags, maximal merge groups, and three-valued pair
+diagnostics (``same`` / ``different`` with the earliest offset witness /
+``insufficient``).  It uses no symbol names and does not touch the legacy
+lookup entry points.
 """
 import bisect
 import hashlib
+import heapq
 import json
 import os
 import re
 import struct
 import tempfile
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -641,3 +653,563 @@ def _record_name(payload, record):
             return name
         position += length
     return None
+
+
+# --------------------------------------------------------------------------
+# Capture diagnosis
+#
+# A batch pairs clock domains (each with one shared integer offset chosen
+# anywhere in a closed range), spacetime mapping observations (half-open
+# time x address boxes), and sampled frames (domain, tick, pc).  The goal is
+# to attribute every frame to the build locations its allowed calibrations
+# reach, to roll frames up into maximal mergeable groups, and to diagnose the
+# requested pairs with an earliest counterexample witness.
+#
+# The state of one frame over its offset range is a canonical partition into
+# runs labelled mapped ``(build, image_offset)``, explicitly unmapped, or
+# unknown.  Offset ranges may span 10**12 integers, so runs (not offsets) are
+# the unit of analysis.  At most 131,072 frame/observation intersections
+# may exist in a batch, which keeps the enumerated work linear in the
+# evidence; two observations overlapping in both time and address invalidate
+# the whole batch even when no frame touches the overlap.
+# --------------------------------------------------------------------------
+
+_DIAG_MAX_DOMAINS = 64
+_DIAG_MAX_OBSERVATIONS = 65_536
+_DIAG_MAX_SAMPLES = 32_768
+_DIAG_MAX_PAIRS = 64
+_DIAG_MAX_INTERSECTIONS = 131_072
+
+_I64_MIN = -(1 << 63)
+_I64_MAX = (1 << 63) - 1
+_U64_MAX = (1 << 64) - 1
+_U64_END = 1 << 64
+_TIME_END_LIMIT = 1 << 63
+
+# Run label tags.  A run is a half-open offset interval ``(start, end)``
+# with one constant label.  Mapped runs carry ``(build, image_offset)``.
+_R_UNKNOWN = 0
+_R_UNMAPPED = 1
+_R_MAPPED = 2
+
+
+def _diag_require_int(value, what):
+    if type(value) is not int:
+        raise ValueError('invalid ' + what)
+    return value
+
+
+def _diag_validate_clock_bounds(clock_bounds):
+    if not isinstance(clock_bounds, dict):
+        raise ValueError('clock_bounds must be a dictionary')
+    if not 1 <= len(clock_bounds) <= _DIAG_MAX_DOMAINS:
+        raise ValueError('clock_bounds must contain 1..64 domains')
+    bounds = {}
+    for domain, span in clock_bounds.items():
+        if not _valid_build(domain):
+            raise ValueError('invalid clock domain identity')
+        if not isinstance(span, (list, tuple)) or len(span) != 2:
+            raise ValueError('clock offset bound must be a (lo, hi) row')
+        lo, hi = span
+        _diag_require_int(lo, 'clock offset')
+        _diag_require_int(hi, 'clock offset')
+        if not _I64_MIN <= lo <= _I64_MAX or not _I64_MIN <= hi <= _I64_MAX:
+            raise ValueError('clock offset out of signed 64-bit range')
+        if lo > hi:
+            raise ValueError('clock offset bounds are reversed')
+        bounds[domain] = (lo, hi)
+    return bounds
+
+
+def _diag_validate_observations(observations):
+    if not isinstance(observations, (list, tuple)):
+        raise ValueError('observations must be a sequence')
+    if len(observations) > _DIAG_MAX_OBSERVATIONS:
+        raise ValueError('too many observations')
+    rows = []
+    for row in observations:
+        if not isinstance(row, (list, tuple)) or len(row) != 6:
+            raise ValueError('invalid observation row')
+        time_start, time_end, pc_start, pc_end, build, image_start = row
+
+        _diag_require_int(time_start, 'observation time start')
+        if not _I64_MIN <= time_start <= _I64_MAX:
+            raise ValueError('observation time start out of signed 64-bit range')
+
+        _diag_require_int(time_end, 'observation time end')
+        if time_end <= time_start or time_end > _TIME_END_LIMIT:
+            raise ValueError('invalid observation time interval')
+
+        _diag_require_int(pc_start, 'observation pc start')
+        if not 0 <= pc_start <= _U64_MAX:
+            raise ValueError('observation pc start out of unsigned 64-bit range')
+
+        _diag_require_int(pc_end, 'observation pc end')
+        if pc_end <= pc_start or pc_end > _U64_END:
+            raise ValueError('invalid observation address interval')
+
+        if build is None:
+            if image_start is not None:
+                raise ValueError('unmapped observation must have null image start')
+            norm_build = None
+            norm_image_start = None
+        else:
+            if not _valid_build(build):
+                raise ValueError('invalid observation build identity')
+            _diag_require_int(image_start, 'observation image start')
+            if not 0 <= image_start <= _U64_MAX:
+                raise ValueError('observation image start out of unsigned 64-bit range')
+            # The last address covered by the half-open interval is
+            # pc_end - 1; its image offset is the observation's last one.
+            last_image_offset = image_start + pc_end - pc_start - 1
+            if not 0 <= last_image_offset <= _U64_MAX:
+                raise ValueError('last observation image offset out of unsigned 64-bit range')
+            norm_build = build
+            norm_image_start = image_start
+
+        rows.append((time_start, time_end, pc_start, pc_end,
+                     norm_build, norm_image_start))
+    return rows
+
+
+def _diag_validate_samples(samples, bounds):
+    if not isinstance(samples, (list, tuple)) or not 1 <= len(samples) <= _DIAG_MAX_SAMPLES:
+        raise ValueError('samples must contain 1..32768 rows')
+    rows = []
+    for row in samples:
+        if not isinstance(row, (list, tuple)) or len(row) != 3:
+            raise ValueError('invalid sample row')
+        domain, tick, pc = row
+        if not isinstance(domain, str) or domain not in bounds:
+            raise ValueError('sample domain is not registered in clock_bounds')
+        _diag_require_int(tick, 'sample tick')
+        if not _I64_MIN <= tick <= _I64_MAX:
+            raise ValueError('sample tick out of signed 64-bit range')
+        _diag_require_int(pc, 'sample pc')
+        if not 0 <= pc <= _U64_MAX:
+            raise ValueError('sample pc out of unsigned 64-bit range')
+        lo, hi = bounds[domain]
+        time_lo = tick + lo
+        time_hi = tick + hi
+        if not _I64_MIN <= time_lo <= _I64_MAX or not _I64_MIN <= time_hi <= _I64_MAX:
+            raise ValueError('calibrated sample time out of signed 64-bit range')
+        rows.append((domain, tick, pc, time_lo, time_hi))
+    return rows
+
+
+def _diag_validate_pairs(pairs, sample_count):
+    if not isinstance(pairs, (list, tuple)) or len(pairs) > _DIAG_MAX_PAIRS:
+        raise ValueError('pairs must contain at most 64 rows')
+    rows = []
+    for row in pairs:
+        if not isinstance(row, (list, tuple)) or len(row) != 2:
+            raise ValueError('invalid pair row')
+        left, right = row
+        _diag_require_int(left, 'pair left position')
+        _diag_require_int(right, 'pair right position')
+        if not 0 <= left < sample_count or not 0 <= right < sample_count:
+            raise ValueError('pair position out of sample range')
+        rows.append((left, right))
+    return rows
+
+
+def _diag_validate(clock_bounds, observations, samples, pairs):
+    bounds = _diag_validate_clock_bounds(clock_bounds)
+    obs = _diag_validate_observations(observations)
+    frames = _diag_validate_samples(samples, bounds)
+    pair_rows = _diag_validate_pairs(pairs, len(frames))
+    return bounds, obs, frames, pair_rows
+
+
+def _diag_rectangles_overlap(obs):
+    """Return True if any two observations overlap in both time and address.
+
+    Half-open intervals: ``[a, b)`` and ``[c, d)`` overlap iff
+    ``max(a, c) < min(b, d)``, so touching boundaries are legal.  A time
+    sweep keeps time-active observations; a segment tree over compressed
+    address starts stores the maximum active address end and answers the
+    dynamic interval-overlap query in O(log N).
+    """
+    count = len(obs)
+    if count < 2:
+        return False
+
+    starts = sorted({row[2] for row in obs})
+    start_index = {value: i for i, value in enumerate(starts)}
+    coordinate_count = len(starts)
+    size = 1
+    while size < coordinate_count:
+        size <<= 1
+
+    # Segment tree leaf value = maximum active pc_end at that pc_start.
+    tree = [-1] * (2 * size)
+    heaps = [[] for _ in range(coordinate_count)]
+    active = [True] * count
+
+    def refresh(coord):
+        heap = heaps[coord]
+        while heap and not active[heap[0][1]]:
+            heapq.heappop(heap)
+        tree[size + coord] = -heap[0][0] if heap else -1
+        node = (size + coord) >> 1
+        while node:
+            left_value = tree[node << 1]
+            right_value = tree[node << 1 | 1]
+            tree[node] = left_value if left_value >= right_value else right_value
+            node >>= 1
+
+    order = sorted(range(count),
+                   key=lambda oid: (obs[oid][0], obs[oid][1],
+                                    obs[oid][2], obs[oid][3]))
+    time_heap = []
+    for oid in order:
+        time_start, time_end, pc_start, pc_end = obs[oid][:4]
+
+        # Observations ending at or before this start only touch (or lie
+        # before) the current interval; half-open touching is legal.
+        while time_heap and time_heap[0][0] <= time_start:
+            _end, expired = heapq.heappop(time_heap)
+            active[expired] = False
+            refresh(start_index[obs[expired][2]])
+
+        # Any active address interval [s', e') overlaps [pc_start, pc_end)
+        # iff s' < pc_end and e' > pc_start.  The prefix of starts below
+        # pc_end is queried for its maximum end.
+        prefix = bisect.bisect_left(starts, pc_end)
+        left = size
+        right = size + prefix
+        max_end = -1
+        while left < right:
+            if left & 1:
+                if tree[left] > max_end:
+                    max_end = tree[left]
+                left += 1
+            if right & 1:
+                right -= 1
+                if tree[right] > max_end:
+                    max_end = tree[right]
+            left >>= 1
+            right >>= 1
+        if max_end > pc_start:
+            return True
+
+        coord = start_index[pc_start]
+        heapq.heappush(heaps[coord], (-pc_end, oid))
+        active[oid] = True
+        refresh(coord)
+        heapq.heappush(time_heap, (time_end, oid))
+
+    return False
+
+
+def _diag_build_address_index(obs, frames):
+    """Build the address-stabbing index used for per-frame evidence.
+
+    Address endpoints and every sample pc are coordinate-compressed.  Each
+    observation's address range is inserted into the canonical nodes of an
+    iterative segment tree over coordinate indices.  A frame pc walks the
+    leaf-to-root path and therefore sees every observation whose address
+    interval contains it exactly once.
+
+    Every node's observation list is sorted by time interval.  Observations
+    sharing a node all cover the node's first coordinate, so batch validity
+    forces their time intervals to be pairwise disjoint; the observations
+    intersecting a frame's possible time window are then one contiguous slice
+    found with two binary searches.
+    """
+    coordinates = set()
+    for row in obs:
+        coordinates.add(row[2])
+        coordinates.add(row[3])
+    for _domain, _tick, pc, _time_lo, _time_hi in frames:
+        coordinates.add(pc)
+    coords = sorted(coordinates)
+    coord_index = {value: i for i, value in enumerate(coords)}
+    coordinate_count = len(coords)
+
+    size = 1
+    while size < coordinate_count:
+        size <<= 1
+    nodes = [None] * (2 * size)
+
+    for oid, row in enumerate(obs):
+        pc_start, pc_end = row[2], row[3]
+        left = coord_index[pc_start] + size
+        right = coord_index[pc_end] + size
+        while left < right:
+            if left & 1:
+                bucket = nodes[left]
+                if bucket is None:
+                    nodes[left] = [oid]
+                else:
+                    bucket.append(oid)
+                left += 1
+            if right & 1:
+                right -= 1
+                bucket = nodes[right]
+                if bucket is None:
+                    nodes[right] = [oid]
+                else:
+                    bucket.append(oid)
+            left >>= 1
+            right >>= 1
+
+    # Replace each bucket with (sorted ids, sorted starts, sorted ends).
+    for node in range(1, 2 * size):
+        bucket = nodes[node]
+        if bucket is None:
+            continue
+        bucket.sort(key=lambda oid: (obs[oid][0], obs[oid][1]))
+        starts = tuple(obs[oid][0] for oid in bucket)
+        ends = tuple(obs[oid][1] for oid in bucket)
+        nodes[node] = (tuple(bucket), starts, ends)
+
+    return coords, coord_index, size, nodes
+
+
+def _diag_canonical_runs(raw_segments, domain_lo, domain_hi_exclusive):
+    """Merge clipped evidence segments into a complete canonical run partition."""
+    raw_segments.sort(key=lambda segment: segment[0])
+    runs = []
+    position = domain_lo
+    for start, end, tag, build, image_offset in raw_segments:
+        if start > position:
+            runs.append((position, start, _R_UNKNOWN, None, None))
+            position = start
+        if (runs and runs[-1][1] == start and runs[-1][2] == tag
+                and runs[-1][3] == build and runs[-1][4] == image_offset):
+            runs[-1] = (runs[-1][0], end, tag, build, image_offset)
+        else:
+            runs.append((start, end, tag, build, image_offset))
+        position = end
+    if position < domain_hi_exclusive:
+        runs.append((position, domain_hi_exclusive, _R_UNKNOWN, None, None))
+    return tuple(runs)
+
+
+def _diag_frame_status(runs):
+    has_unknown = any(run[2] == _R_UNKNOWN for run in runs)
+    has_unmapped = any(run[2] == _R_UNMAPPED for run in runs)
+    locations = tuple(sorted({
+        (run[3], run[4]) for run in runs if run[2] == _R_MAPPED
+    }))
+    if has_unknown:
+        status = 'unknown'
+    elif all(run[2] == _R_UNMAPPED for run in runs):
+        status = 'unmapped'
+    elif not has_unmapped and len(locations) == 1:
+        status = 'exact'
+    else:
+        status = 'ambiguous'
+    return status, locations, has_unknown, has_unmapped
+
+
+def _diag_labels_conflict(left_run, right_run):
+    """Whether two definite labels at one joint choice prove a difference."""
+    left_tag = left_run[2]
+    right_tag = right_run[2]
+    if left_tag == _R_MAPPED and right_tag == _R_MAPPED:
+        return left_run[3] != right_run[3] or left_run[4] != right_run[4]
+    if left_tag == _R_MAPPED and right_tag == _R_UNMAPPED:
+        return True
+    if left_tag == _R_UNMAPPED and right_run[2] == _R_MAPPED:
+        return True
+    # Unknown never proves a difference; two confirmed-unmapped also agree
+    # in being unmapped and therefore do not contradict.
+    return False
+
+
+def _diag_pair_same_domain(left_runs, right_runs):
+    # One shared offset variable: universal agreement means the canonical
+    # label functions are identical and every offset is definitely mapped.
+    if left_runs == right_runs and all(
+            run[2] == _R_MAPPED for run in left_runs):
+        return ('same', None)
+
+    left_index = right_index = 0
+    while left_index < len(left_runs) and right_index < len(right_runs):
+        left_run = left_runs[left_index]
+        right_run = right_runs[right_index]
+        overlap_start = max(left_run[0], right_run[0])
+        overlap_end = min(left_run[1], right_run[1])
+        if overlap_start < overlap_end and _diag_labels_conflict(left_run, right_run):
+            # The first integer offset of this overlapping run pair is the
+            # earliest counterexample for the shared offset.
+            return ('different', (overlap_start, overlap_start))
+        if left_run[1] < right_run[1]:
+            left_index += 1
+        elif left_run[1] > right_run[1]:
+            right_index += 1
+        else:
+            left_index += 1
+            right_index += 1
+    return ('insufficient', None)
+
+
+def _diag_pair_cross_domain(left_runs, right_runs):
+    # Independent offset variables: universal equality is possible only when
+    # both frames are constant at the same definite location.
+    if (len(left_runs) == 1 and left_runs[0][2] == _R_MAPPED
+            and len(right_runs) == 1 and right_runs[0][2] == _R_MAPPED
+            and left_runs[0][3] == right_runs[0][3]
+            and left_runs[0][4] == right_runs[0][4]):
+        return ('same', None)
+
+    first_mapped = None
+    first_unmapped = None
+    for index, run in enumerate(right_runs):
+        if run[2] == _R_MAPPED and first_mapped is None:
+            first_mapped = index
+        if run[2] == _R_UNMAPPED and first_unmapped is None:
+            first_unmapped = index
+
+    first_location = None
+    first_other_location = None
+    if first_mapped is not None:
+        first_location = (right_runs[first_mapped][3],
+                          right_runs[first_mapped][4])
+        for index in range(first_mapped + 1, len(right_runs)):
+            run = right_runs[index]
+            if run[2] == _R_MAPPED and (run[3], run[4]) != first_location:
+                first_other_location = index
+                break
+
+    # Lexicographic order on (left_offset, right_offset): sweep the left
+    # frame's runs from its domain low bound and, within each left run, pick
+    # the earliest right run whose definite label contradicts the left label.
+    for left_run in left_runs:
+        left_tag = left_run[2]
+        if left_tag == _R_UNKNOWN:
+            continue
+        if left_tag == _R_UNMAPPED:
+            if first_mapped is not None:
+                return ('different',
+                        (left_run[0], right_runs[first_mapped][0]))
+            continue
+
+        left_location = (left_run[3], left_run[4])
+        best_right = first_unmapped
+        if first_mapped is not None:
+            first_right_run = right_runs[first_mapped]
+            if (first_right_run[3], first_right_run[4]) != left_location:
+                candidate = first_mapped
+            else:
+                candidate = first_other_location
+            if candidate is not None and (
+                    best_right is None or candidate < best_right):
+                best_right = candidate
+        if best_right is not None:
+            return ('different',
+                    (left_run[0], right_runs[best_right][0]))
+
+    return ('insufficient', None)
+
+
+def diagnose_capture(clock_bounds, observations, samples, *, pairs=()):
+    """Attribute one captured process batch and roll frames into groups.
+
+    Only the records passed to this call are used; the legacy
+    ``SymbolLookup`` / ``PackedSymbolLookup`` entry points keep their
+    original behaviour and do not read symbol names here.
+    """
+    bounds, obs, frame_rows, pair_rows = _diag_validate(
+        clock_bounds, observations, samples, pairs)
+
+    if _diag_rectangles_overlap(obs):
+        raise ValueError('observations overlap in both time and address')
+
+    _coords, coord_index, tree_size, nodes = _diag_build_address_index(
+        obs, frame_rows)
+
+    frame_runs = []
+    frame_results = []
+    total_intersections = 0
+
+    for position, (domain, tick, pc, time_lo, time_hi) in enumerate(frame_rows):
+        domain_lo, domain_hi = bounds[domain]
+        domain_hi_exclusive = domain_hi + 1
+        coordinate_index = coord_index[pc]
+        node = tree_size + coordinate_index
+
+        hit_oids = []
+        while node:
+            bucket = nodes[node]
+            if bucket is not None:
+                ids, starts, ends = bucket
+                # Integer possible reference times are [time_lo, time_hi],
+                # equivalent to the half-open query [time_lo, time_hi + 1).
+                slice_left = bisect.bisect_right(ends, time_lo)
+                slice_right = bisect.bisect_right(starts, time_hi) - 1
+                if slice_left <= slice_right:
+                    total_intersections += slice_right - slice_left + 1
+                    if total_intersections > _DIAG_MAX_INTERSECTIONS:
+                        raise ValueError('too many frame-observation intersections')
+                    hit_oids.extend(ids[slice_left:slice_right + 1])
+            node >>= 1
+
+        raw_segments = []
+        for oid in hit_oids:
+            obs_start, obs_end, pc_start, pc_end, build, image_start = obs[oid]
+            offset_start = max(domain_lo, obs_start - tick)
+            offset_end = min(domain_hi_exclusive, obs_end - tick)
+            if offset_start >= offset_end:
+                # The slice logic guarantees a positive intersection; keep
+                # the guard so the partition stays well formed.
+                continue
+            if build is None:
+                raw_segments.append((offset_start, offset_end,
+                                     _R_UNMAPPED, None, None))
+            else:
+                image_offset = image_start + pc - pc_start
+                raw_segments.append((offset_start, offset_end,
+                                     _R_MAPPED, build, image_offset))
+
+        runs = _diag_canonical_runs(raw_segments, domain_lo, domain_hi_exclusive)
+        frame_runs.append(runs)
+        status, locations, has_unknown, has_unmapped = _diag_frame_status(runs)
+        frame_results.append((status, locations, has_unknown, has_unmapped))
+
+    # Build the maximal merge partition.  Frames whose offset function is
+    # fully mapped and identical within a domain form one equivalence class.
+    # Constant single-location classes are exact frames and are additionally
+    # merged across domains by their deterministic location.
+    same_domain_classes = defaultdict(list)
+    exact_location_members = defaultdict(list)
+    groups = []
+
+    for position, runs in enumerate(frame_runs):
+        status = frame_results[position][0]
+        if status == 'exact':
+            location = frame_results[position][1][0]
+            exact_location_members[location].append(position)
+        elif all(run[2] == _R_MAPPED for run in runs):
+            domain = frame_rows[position][0]
+            same_domain_classes[(domain, runs)].append(position)
+        else:
+            # Unknown or confirmed-unmapped offsets cannot prove a merge.
+            groups.append((position,))
+
+    for members in same_domain_classes.values():
+        groups.append(tuple(members))
+    for members in exact_location_members.values():
+        groups.append(tuple(members))
+
+    groups.sort(key=lambda group: group[0])
+    group_tuple = tuple(groups)
+
+    pair_results = []
+    for left_position, right_position in pair_rows:
+        left_domain = frame_rows[left_position][0]
+        right_domain = frame_rows[right_position][0]
+        left_runs = frame_runs[left_position]
+        right_runs = frame_runs[right_position]
+        if left_domain == right_domain:
+            pair_results.append(_diag_pair_same_domain(left_runs, right_runs))
+        else:
+            pair_results.append(_diag_pair_cross_domain(left_runs, right_runs))
+
+    return {
+        'frames': tuple(frame_results),
+        'groups': group_tuple,
+        'pairs': tuple(pair_results),
+    }
