@@ -274,6 +274,74 @@ print(len(third['traces'][0][1]))   # 2
 
 The full acceptance walkthrough (the boundary-PC signal/call chain, both recapture decisions over the same missing pages, and the 16,384-page run with its consumed-page count and peak RSS delta) is `python3 -B unwind_demo.py`; the runnable test suite is `python3 -B -m unittest test_unwind`.
 
+## Linker-provenance sampling filters
+
+`RewriteCapture(regions, origins, rewrites, installed)` fixes one process address map and the linker's provenance evidence. After construction it can be queried repeatedly; the object never touches symbol names.
+
+* `regions`: 0–2,048 `Region` mappings (half-open, non-overlapping, any order). `Region.build` may differ from the logical source build.
+* `origins`: 0–8,192 `(build, image_start, width)` logical source blocks; the row index is the block ID. `width` is 1–64 bytes; ranges inside one build may touch but not overlap.
+* `rewrites`: 0–8,192 `(width, parents)` rows numbered after the origins. Parent IDs must name earlier, equally wide blocks; `parents` holds 1–16 distinct entries and one `None` branch means that branch's evidence was lost. Total blocks ≤ 32,768 and parent entries ≤ 131,072. Every relative byte of a rewrite inherits the same relative byte of all parents. Several rewrite paths back to one origin count once.
+* `installed`: 0–8,192 `(pc_start, block)` rows naming the block copies the collector can actually see. A block may load at several virtual addresses; each copy is an independent sample. The half-open block interval must sit inside one region and never overlap another installed copy. Addresses in a region but not installed have no provenance and never enter a filter.
+
+`attribute(pcs)` returns `(status, locations)` per PC in submission order. `locations` is the sorted deduped tuple of every evidenced `(build, image_offset)`, with the PC's offset inside the loaded block. `unmapped` means no region; `unknown` means inside the map but uninstalled, or a loaded block with any missing parent branch (known locations are still reported); otherwise `exact` for one source and `ambiguous` for several.
+
+`plan(subscriptions)` turns 0–8 subscriptions `(reader_id, slots, wants)` into collector filters. `wants` are `(origin, lo, hi)` half-open byte ranges of one origin (non-overlapping and edge-touching allowed within a subscription, order preserved). A virtual byte is collectable if and only if it belongs to a loaded block, that block's evidence is complete, and **every** possible source byte is selected by this same subscription. A subscription keeps shared bytes its own evidence covers even when one sample still cannot be split to a single origin.
+
+Each result is `(reader_id, status, ranges, needed_slots, coverage)` in input order:
+
+* `ready` carries the complete tuple of merged half-open virtual `(start, end)` ranges (an empty tuple is still `ready`).
+* `slot-limit` means the necessary ranges exceed `slots`; nothing is published (`ranges == ()`), and truncating or skipping a gap is never allowed.
+* `needed_slots` always reports the full range count before any slot limit.
+* `coverage` returns `(full, partial, blocked, absent)` byte counts per `wants` row (also before the slot limit). For each selected source byte, count every loaded virtual byte whose provenance can reach it: no copy is `absent`, copies exist but none collectable is `blocked`, some-but-not-all is `partial`, and every copy collectable is `full`. A copy with one known source and one missing branch still counts as a copy of the known source, so it can turn a complete byte partial; the missing branch alone never proves a specific source byte has a copy.
+
+All shape, reference, range and limit errors raise `ValueError` for the whole batch (no partial results); the object stays usable for a later valid call. Provenance is kept as deduplicated bitsets and copy counts as bit-plane counters, so the plan never expands the full source lineage: constructing and planning the 8,192-origin / 8,192-copy scale fixture stays well under 64 MiB of peak RSS growth and 8 seconds.
+
+### Minimal runnable example
+
+```python
+from symbols import Region, RewriteCapture
+
+# build-a and build-b share one original range; a later rewrite folds it
+# again through two paths (they deduplicate); another copy is build-a only.
+capture = RewriteCapture(
+    regions=[Region(0x400000, 0x402000, 0, 'build-map')],
+    origins=[('build-a', 0x100, 4), ('build-b', 0x200, 4)],
+    rewrites=[(4, (0, 1)), (4, (2,)), (4, (3, 0)), (4, (0,))],
+    installed=[(0x400000, 4), (0x401000, 5), (0x401004, 5)])
+
+print(capture.attribute([0x400000]))   # one shared PC, two sources
+# (('ambiguous', (('build-a', 256), ('build-b', 512))),)
+
+# Subscribing only build-a cannot collect the shared block (it also carries
+# build-b bytes), so only the exclusive copy is enabled and build-a's
+# shared bytes stay blocked for this subscription.
+print(capture.plan([('a-only', 4, [(0, 0, 4)])]))
+# (('a-only', 'ready', ((0x401000, 0x401008),), 1, ((0, 4, 0, 0),)),)
+
+# Subscribing all of build-a plus the first half of build-b collects the
+# shared block's first two bytes and the whole exclusive copy; build-a is
+# half full / half partial, build-b's half is full.
+print(capture.plan([('both', 4, [(0, 0, 4), (1, 0, 2)])]))
+# (('both', 'ready', ((0x400000, 0x400002), (0x401000, 0x401008)), 2,
+#   ((2, 2, 0, 0), (2, 0, 0, 0))),)
+```
+
+The caller uses `ranges` only when `status == 'ready'`: configure them as the collector's virtual-address filter. When `status == 'slot-limit'`, compare `needed_slots` with `slots` to size the collector or narrow the subscription; the empty `ranges` must never be installed. `coverage` explains gaps: `blocked` means copies exist but their evidence (or this subscription's bytes) blocks them, and `absent` means no loaded copy exists at all, so a missed hot spot is not merely a sampling gap.
+
+Typical full run:
+
+```python
+capture = RewriteCapture(regions, origins, rewrites, installed)
+for row in capture.plan(subscriptions):
+    if row[1] == 'ready':
+        print(row[0], row[2])     # install these ranges
+    else:
+        print(row[0], 'needs', row[3], 'slots')
+    print('coverage', row[4])      # full/partial/blocked/absent per want
+```
+
+The acceptance walkthrough (shared PC sources, both subscriptions' ranges and coverage, the missing-parent plan before and after repair, and the scale fixture's filter counts with time and peak RSS) is `python3 -B rewrite_demo.py`; the runnable test suite is `python3 -B -m unittest test_rewrite`.
+
 ## Run locally
 
 Requires Python 3.9+ and the standard library. The demo writes synthetic exports to a temporary directory and includes a wrong-build export.
@@ -287,6 +355,7 @@ python3 -m venv .venv
 .venv/bin/python -B diagnose_demo.py
 .venv/bin/python -B bench_diagnose.py
 .venv/bin/python -B unwind_demo.py
+.venv/bin/python -B rewrite_demo.py
 ```
 
 Expected demonstration output:

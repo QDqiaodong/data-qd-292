@@ -32,6 +32,14 @@ companion recapture plan names the whole pages that would unlock the next
 recovery point, gated by a post-incident capture policy that may be
 narrower than the original collection.  Pages stream through a temporary
 file so a full 16,384-page capture never resides in memory.
+
+``RewriteCapture`` fixes one process address map plus linker provenance:
+logical ``origins``, block ``rewrites`` that may lose a branch, and
+``installed`` loaded copies.  ``attribute`` reports every evidenced
+``(build, image_offset)`` for a PC, deduplicating rewrite paths; ``plan``
+translates subscriptions into merged virtual filter ranges, refusing to
+publish when the necessary slots exceed the budget and reporting per-want
+coverage before that limit.
 """
 import bisect
 import hashlib
@@ -2428,3 +2436,449 @@ def unwind_capture(regions, rules, threads, pages, *, capture_policy=()):
         return {'traces': tuple(traces), 'recapture': tuple(recapture)}
     finally:
         stream.close()
+
+
+# --------------------------------------------------------------------------
+# Linker-provenance attribution and sampling filters
+#
+# ``RewriteCapture`` fixes one process address map plus linker provenance
+# evidence.  ``origins`` are logical source blocks; ``rewrites`` fold blocks
+# together and may lose a branch (``None``).  ``installed`` lists the block
+# copies the collector can actually see.  Provenance flows from a rewrite to
+# its parents byte-for-byte, so a loaded virtual byte can stand for several
+# logical source bytes at once.  ``attribute`` reports every evidenced
+# ``(build, image_offset)`` for a PC.  ``plan`` translates subscriptions into
+# virtual filter intervals: a virtual byte is collectable only when its
+# loaded block has complete evidence and every possible source byte is
+# selected by the same subscription.  Provenance sets are kept as integer
+# bitsets (deduplicating rewrite paths) and per-origin copy counts are
+# maintained as bit-plane counters, so planning never expands the source
+# lineage.
+# --------------------------------------------------------------------------
+
+_RW_MAX_BLOCKS = 32_768
+_RW_MAX_ORIGINS = 8_192
+_RW_MAX_INSTALLED = 8_192
+_RW_MAX_PARENT_ROWS = 16
+_RW_MAX_PARENT_ENTRIES = 131_072
+_RW_MAX_WIDTH = 64
+_RW_MAX_PCS = 64
+_RW_MAX_SUBSCRIPTIONS = 8
+_RW_MAX_SLOTS = 8_192
+_RW_MAX_WANTS = 8_192
+
+
+def _rw_rows(value, what):
+    if not isinstance(value, (list, tuple)):
+        raise ValueError('invalid ' + what)
+    return value
+
+
+def _rw_int(value, what):
+    if not _is_int(value):
+        raise ValueError('invalid ' + what)
+    return value
+
+
+def _rw_plane_add(planes, bits):
+    """Add one to each counter whose origin bit is set (bit-plane counter)."""
+    k = 0
+    while bits:
+        if k == len(planes):
+            planes.append(0)
+        carry = planes[k] & bits
+        planes[k] ^= bits
+        bits = carry
+        k += 1
+
+
+def _rw_decode(planes, count):
+    """Turn bit planes back into one integer count per origin."""
+    result = [0] * count
+    for k, plane in enumerate(planes):
+        if not plane:
+            continue
+        value = 1 << k
+        while plane:
+            low = plane & -plane
+            result[low.bit_length() - 1] += value
+            plane ^= low
+    return result
+
+
+class RewriteCapture:
+    """Fixed process map and linker provenance evidence, reusable queries."""
+
+    def __init__(self, regions, origins, rewrites, installed):
+        region_rows = self._validate_regions(regions)
+        origin_rows = self._validate_origins(origins)
+        rewrite_rows, block_widths = self._validate_rewrites(
+            origin_rows, rewrites)
+        installed_rows = self._validate_installed(
+            installed, block_widths, region_rows)
+
+        total = len(origin_rows) + len(rewrite_rows)
+        self._region_starts = [row[0] for row in region_rows]
+        self._regions = region_rows
+        self._origin_builds = [row[0] for row in origin_rows]
+        self._origin_starts = [row[1] for row in origin_rows]
+        self._origin_widths = [row[2] for row in origin_rows]
+        self._widths = block_widths
+        self._installed = installed_rows
+        self._installed_starts = [row[0] for row in installed_rows]
+
+        provenance = [0] * total
+        complete = [True] * total
+        for index in range(len(origin_rows)):
+            provenance[index] = 1 << index
+        for offset, (_width, parents) in enumerate(rewrite_rows):
+            block = len(origin_rows) + offset
+            bits = 0
+            whole = True
+            for parent in parents:
+                if parent is None:
+                    whole = False
+                else:
+                    bits |= provenance[parent]
+                    if not complete[parent]:
+                        whole = False
+            provenance[block] = bits
+            complete[block] = whole
+        self._provenance = provenance
+        self._complete = complete
+        self._rewrite_rows = rewrite_rows
+
+        total_planes = []
+        for _pc, block in installed_rows:
+            _rw_plane_add(total_planes, provenance[block])
+        self._total_counts = _rw_decode(total_planes, len(origin_rows))
+        self._has_origins = bool(origin_rows)
+
+    # -- validation -------------------------------------------------------
+
+    @staticmethod
+    def _validate_regions(regions):
+        rows = _rw_rows(regions, 'mapped regions')
+        if len(rows) > _MAX_REGIONS:
+            raise ValueError('too many mapped regions')
+        mapped = []
+        for region in rows:
+            try:
+                start = region.start
+                end = region.end
+                offset = region.offset
+                build = region.build
+            except AttributeError as exc:
+                raise ValueError('invalid mapped region') from exc
+            _require_u64(start, 'region start')
+            if not _is_int(end) or not start < end <= _U64_END:
+                raise ValueError('invalid region end')
+            _require_u64(offset, 'region offset')
+            _require_build(build)
+            if offset + (end - start) > _U64_END:
+                raise ValueError('mapped region image offset leaves unsigned '
+                                 '64-bit range')
+            mapped.append((start, end, offset, build))
+        mapped.sort(key=lambda row: row[0])
+        previous = 0
+        for row in mapped:
+            if row[0] < previous:
+                raise ValueError('overlapping mapped regions')
+            previous = row[1]
+        return mapped
+
+    @staticmethod
+    def _validate_origins(origins):
+        rows = _rw_rows(origins, 'origin blocks')
+        if len(rows) > _RW_MAX_ORIGINS:
+            raise ValueError('too many origin blocks')
+        compiled = []
+        for row in rows:
+            if not isinstance(row, (list, tuple)) or len(row) != 3:
+                raise ValueError('invalid origin block row')
+            build, image_start, width = row
+            _require_build(build)
+            _require_u64(image_start, 'origin image start')
+            if not _is_int(width) or not 1 <= width <= _RW_MAX_WIDTH:
+                raise ValueError('invalid origin block width')
+            if image_start + width > _U64_END:
+                raise ValueError('origin block image range leaves unsigned '
+                                 '64-bit range')
+            compiled.append((build, image_start, width))
+        ordered = sorted(compiled, key=lambda row: (row[0], row[1]))
+        previous_build = None
+        previous_end = 0
+        for build, image_start, width in ordered:
+            if build != previous_build:
+                previous_build = build
+                previous_end = 0
+            if image_start < previous_end:
+                raise ValueError('overlapping origin blocks in one build')
+            previous_end = image_start + width
+        return compiled
+
+    @staticmethod
+    def _validate_rewrites(origin_rows, rewrites):
+        rows = _rw_rows(rewrites, 'rewrite blocks')
+        widths = [row[2] for row in origin_rows]
+        if len(origin_rows) + len(rows) > _RW_MAX_BLOCKS:
+            raise ValueError('too many blocks')
+        compiled = []
+        parent_entries = 0
+        for offset, row in enumerate(rows):
+            if not isinstance(row, (list, tuple)) or len(row) != 2:
+                raise ValueError('invalid rewrite block row')
+            width, parents = row
+            if not _is_int(width) or not 1 <= width <= _RW_MAX_WIDTH:
+                raise ValueError('invalid rewrite block width')
+            if not isinstance(parents, (list, tuple)) \
+                    or not 1 <= len(parents) <= _RW_MAX_PARENT_ROWS:
+                raise ValueError('invalid rewrite parents')
+            parent_entries += len(parents)
+            if parent_entries > _RW_MAX_PARENT_ENTRIES:
+                raise ValueError('too many rewrite parent entries')
+            block = len(origin_rows) + offset
+            seen_missing = False
+            seen_ints = set()
+            compiled_parents = []
+            for parent in parents:
+                if parent is None:
+                    if seen_missing:
+                        raise ValueError('duplicate rewrite parent')
+                    seen_missing = True
+                    compiled_parents.append(None)
+                    continue
+                if not _is_int(parent) or not 0 <= parent < block:
+                    raise ValueError('rewrite parent must be an earlier block')
+                if parent in seen_ints:
+                    raise ValueError('duplicate rewrite parent')
+                if widths[parent] != width:
+                    raise ValueError('rewrite parent width mismatch')
+                seen_ints.add(parent)
+                compiled_parents.append(parent)
+            compiled.append((width, tuple(compiled_parents)))
+            widths.append(width)
+        return compiled, widths
+
+    @staticmethod
+    def _validate_installed(installed, widths, region_rows):
+        rows = _rw_rows(installed, 'installed blocks')
+        if len(rows) > _RW_MAX_INSTALLED:
+            raise ValueError('too many installed blocks')
+        starts = [row[0] for row in region_rows]
+        compiled = []
+        for row in rows:
+            if not isinstance(row, (list, tuple)) or len(row) != 2:
+                raise ValueError('invalid installed block row')
+            pc_start, block = row
+            _require_u64(pc_start, 'installed block pc start')
+            if not _is_int(block) or not 0 <= block < len(widths):
+                raise ValueError('installed block reference is invalid')
+            width = widths[block]
+            if pc_start + width > _U64_END:
+                raise ValueError('installed block leaves unsigned 64-bit range')
+            index = bisect.bisect_right(starts, pc_start) - 1
+            if index < 0 or pc_start + width > region_rows[index][1]:
+                raise ValueError('installed block is not inside a region')
+            compiled.append((pc_start, block))
+        compiled.sort(key=lambda row: row[0])
+        previous = 0
+        for pc_start, block in compiled:
+            if pc_start < previous:
+                raise ValueError('overlapping installed blocks')
+            previous = pc_start + widths[block]
+        return compiled
+
+    # -- attribution ------------------------------------------------------
+
+    def attribute(self, pcs):
+        """Return ``(status, locations)`` for each submitted PC."""
+        rows = _rw_rows(pcs, 'program counters')
+        if len(rows) > _RW_MAX_PCS:
+            raise ValueError('too many program counters')
+        asks = [_require_u64(pc, 'program counter') for pc in rows]
+        region_starts = self._region_starts
+        regions = self._regions
+        inst_starts = self._installed_starts
+        installed = self._installed
+        widths = self._widths
+        builds = self._origin_builds
+        origins = self._origin_starts
+        result = []
+        for pc in asks:
+            index = bisect.bisect_right(region_starts, pc) - 1
+            if index < 0 or pc >= regions[index][1]:
+                result.append(('unmapped', ()))
+                continue
+            index = bisect.bisect_right(inst_starts, pc) - 1
+            if index < 0:
+                result.append(('unknown', ()))
+                continue
+            pc_start, block = installed[index]
+            if pc >= pc_start + widths[block]:
+                result.append(('unknown', ()))
+                continue
+            relative = pc - pc_start
+            bits = self._provenance[block]
+            locations = set()
+            while bits:
+                low = bits & -bits
+                origin = low.bit_length() - 1
+                locations.add((builds[origin], origins[origin] + relative))
+                bits ^= low
+            ordered = tuple(sorted(locations))
+            if not self._complete[block]:
+                result.append(('unknown', ordered))
+            elif len(ordered) == 1:
+                result.append(('exact', ordered))
+            else:
+                result.append(('ambiguous', ordered))
+        return tuple(result)
+
+    # -- sampling plan ----------------------------------------------------
+
+    def plan(self, subscriptions):
+        """Translate subscriptions into configurable virtual filter ranges."""
+        rows = _rw_rows(subscriptions, 'subscriptions')
+        if len(rows) > _RW_MAX_SUBSCRIPTIONS:
+            raise ValueError('too many subscriptions')
+        origin_count = len(self._origin_builds)
+        compiled = []
+        seen_readers = set()
+        for row in rows:
+            if not isinstance(row, (list, tuple)) or len(row) != 3:
+                raise ValueError('invalid subscription row')
+            reader_id, slots, wants = row
+            _require_build(reader_id)
+            if reader_id in seen_readers:
+                raise ValueError('duplicate subscription reader')
+            seen_readers.add(reader_id)
+            if not _is_int(slots) or not 0 <= slots <= _RW_MAX_SLOTS:
+                raise ValueError('invalid subscription slot count')
+            wants_rows = _rw_rows(wants, 'subscription wants')
+            if len(wants_rows) > _RW_MAX_WANTS:
+                raise ValueError('too many subscription wants')
+            asks = []
+            intervals = defaultdict(list)
+            for want in wants_rows:
+                if not isinstance(want, (list, tuple)) or len(want) != 3:
+                    raise ValueError('invalid subscription want row')
+                origin, lo, hi = want
+                if not _is_int(origin) or not 0 <= origin < origin_count:
+                    raise ValueError('subscription want origin is invalid')
+                if not _is_int(lo) or not _is_int(hi):
+                    raise ValueError('invalid subscription want interval')
+                if not 0 <= lo < hi <= self._origin_widths[origin]:
+                    raise ValueError('subscription want interval is out of '
+                                     'range')
+                asks.append((origin, lo, hi))
+                intervals[origin].append((lo, hi))
+            for spans in intervals.values():
+                spans.sort()
+                previous_end = 0
+                for lo, hi in spans:
+                    if lo < previous_end:
+                        raise ValueError('overlapping subscription want bytes')
+                    previous_end = hi
+            compiled.append((reader_id, slots, asks))
+
+        results = []
+        for reader_id, slots, asks in compiled:
+            results.append(self._plan_one(reader_id, slots, asks))
+        return tuple(results)
+
+    def _plan_one(self, reader_id, slots, asks):
+        origin_count = len(self._origin_builds)
+        selection = [0] * origin_count
+        wanted_bytes = set()
+        for origin, lo, hi in asks:
+            selection[origin] |= ((1 << (hi - lo)) - 1) << lo
+            wanted_bytes.update(range(lo, hi))
+
+        total = len(self._widths)
+        masks = [0] * total
+        for block in range(origin_count):
+            masks[block] = selection[block]
+        for block in range(origin_count, total):
+            width, parents = self._rewrite_rows[block - origin_count]
+            mask = (1 << width) - 1
+            for parent in parents:
+                if parent is None:
+                    mask = 0
+                    break
+                mask &= masks[parent]
+            masks[block] = mask
+
+        ranges = []
+        for pc_start, block in self._installed:
+            mask = masks[block]
+            if not mask:
+                continue
+            width = self._widths[block]
+            position = 0
+            while position < width:
+                if mask & (1 << position):
+                    start = position
+                    position += 1
+                    while position < width and mask & (1 << position):
+                        position += 1
+                    ranges.append((pc_start + start, pc_start + position))
+                else:
+                    position += 1
+        ranges.sort()
+        merged = []
+        for start, end in ranges:
+            if merged and start <= merged[-1][1]:
+                if end > merged[-1][1]:
+                    merged[-1] = (merged[-1][0], end)
+            else:
+                merged.append((start, end))
+        needed_slots = len(merged)
+
+        by_byte = {}
+        if wanted_bytes:
+            wanted_mask = 0
+            for position in wanted_bytes:
+                wanted_mask |= 1 << position
+            planes_by_byte = {}
+            for pc_start, block in self._installed:
+                width = self._widths[block]
+                block_mask = masks[block] & ((1 << width) - 1)
+                mask = block_mask & wanted_mask
+                if not mask:
+                    continue
+                bits = self._provenance[block]
+                while mask:
+                    low = mask & -mask
+                    position = low.bit_length() - 1
+                    mask ^= low
+                    planes = planes_by_byte.get(position)
+                    if planes is None:
+                        planes = []
+                        planes_by_byte[position] = planes
+                    _rw_plane_add(planes, bits)
+            for position, planes in planes_by_byte.items():
+                by_byte[position] = _rw_decode(planes, origin_count)
+
+        coverage = []
+        totals = self._total_counts
+        for origin, lo, hi in asks:
+            full = partial = blocked = absent = 0
+            copies = totals[origin]
+            for position in range(lo, hi):
+                decoded = by_byte.get(position)
+                collected = decoded[origin] if decoded is not None else 0
+                if copies == 0:
+                    absent += 1
+                elif collected == 0:
+                    blocked += 1
+                elif collected == copies:
+                    full += 1
+                else:
+                    partial += 1
+            coverage.append((full, partial, blocked, absent))
+
+        if needed_slots > slots:
+            return (reader_id, 'slot-limit', (), needed_slots, tuple(coverage))
+        return (reader_id, 'ready', tuple(merged), needed_slots,
+                tuple(coverage))
