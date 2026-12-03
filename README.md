@@ -213,6 +213,67 @@ The same scenario with assertions and printed values is runnable as
 which asserts the exact candidates, the 16,000 groups and the first/last
 counterexamples and reports the call elapsed time (well under 8 s here).
 
+## Stack-page unwinding with policy-gated recapture
+
+`unwind_capture(regions, rules, threads, pages, *, capture_policy=())` reconstructs the provable call chain of every crashed thread in one immutable incident snapshot. The duty side has the crashed threads' registers, the exact-build mappings and a small set of unwind rules; stack pages arrive from an offline collector as a one-shot stream that may have gaps. The caller — not this function — performs any actual capture.
+
+Inputs:
+
+* `regions`: 0–2,048 `Region` mappings (half-open, non-overlapping, any order). The last mapped byte's image offset must stay inside unsigned 64 bits.
+* `rules`: up to 64 build IDs mapped to at most 32,768 rows in total, each `(start, end, kind, pc_delta, sp_delta)` selecting a rule by a non-overlapping half-open image interval (the end may be `2**64`). `kind` is `stop` (both deltas `None`), `call` or `signal` (two distinct 8-byte multiples in 0–4,096 locating the PC and SP word slots relative to the current SP).
+* `threads`: 1–32 rows `(thread_id, pc, sp, active, main, alternate)`, answered in submission order. `main`/`alternate` are page-aligned non-empty half-open stack intervals (`alternate` may be `None`; the two never overlap), `active` names a declared stack, and the initial `sp` is 8-aligned with a full slot inside the active stack.
+* `pages`: a one-shot iterable of at most 16,384 rows `(thread_id, stack, base, data)` — page-aligned `base`, exactly 4,096 `bytes`, the whole page inside the declared stack, rows ordered by thread position, `alternate` before `main`, ascending base, no repeats. Each stack word is an 8-byte little-endian unsigned integer. Pages are distinguished by thread identity.
+* `capture_policy`: 0–4,096 rows `(thread_id, stack, start, end, allowed)` of byte ranges inside the declared stack (overlaps and any order are fine). A page may be newly captured only when every byte is covered by an allowed range and no byte falls in a denied range. The policy constrains new captures only; pages already delivered unwind regardless.
+
+The return value is `{'traces': (...), 'recapture': (...)}` with one entry per thread in input order:
+
+* `traces[i] = (thread_id, frames, reason, missing_pages)`. `frames` runs from the top frame towards callers as `(raw_pc, lookup_pc, sp, stack, build, image_offset)` tuples. The initial `lookup_pc` equals `raw_pc`; a `call` step looks the next frame up at its saved return address minus one, while a `signal` step (only `alternate` → `main`, possibly to a lower SP) uses the interrupted instruction address directly — so one raw PC can legitimately appear under two builds. `reason` is `unmapped` (initial PC unmapped, no frames), `no-rule`, `end` (a `stop` rule), `limit` (256 frames delivered; the 256th frame's step is never inspected), `invalid-frame` (the rule cannot run on this stack, a needed slot leaves the stack, or one already-obtained word alone proves the step invalid — the proven prefix is kept), or `missing-pages` (a word was never captured and nothing proves the step invalid; `missing_pages` lists the step's deduplicated `(stack, base)` pages in ascending order, and is `()` for every other reason).
+* `recapture[i] = (thread_id, decision, requested_pages)`. The plan is all-or-nothing per recovery point: `request` carries the complete missing set when every page is allowed, `denied` carries `()` when at least one page is not fully allowed (no half-set is ever proposed), and `none` means the trace does not need pages.
+
+Invalid metadata or page-stream content (bad rows, repeats, over-limit counts, order violations) raises `ValueError` even when unwinding could have finished earlier; an `OSError` raised by the page iterator keeps its class and fails the whole batch without partial results. The call is stateless: re-invoke it with the original pages plus newly captured ones to continue a blocked trace. Pages stream through a temporary file that is cleaned up on success or failure, so processing 16,384 pages (64 MiB) adds well under 32 MiB of peak RSS.
+
+### Minimal runnable example
+
+```python
+from symbols import Region, unwind_capture
+
+regions = [Region(0x1000, 0x2000, 0x1000, 'build-a')]
+rules = {'build-a': [(0x1010, 0x1018, 'call', 0, 8),
+                     (0x1800, 0x1808, 'stop', None, None)]}
+threads = [('worker', 0x1010, 0x50100, 'main', (0x50000, 0x52000), None)]
+
+def page(base, words):
+    data = bytearray(4096)
+    for offset, value in words.items():
+        data[offset:offset + 8] = value.to_bytes(8, 'little')
+    return ('worker', 'main', base, bytes(data))
+
+# The page holding both word slots has not been captured yet.
+first = unwind_capture(regions, rules, threads, [])
+print(first['traces'][0][2:])   # ('missing-pages', (('main', 327680),))
+
+# A single denied byte inside a needed page vetoes the whole request:
+# the recapture plan never proposes a partial set.
+policy = [('worker', 'main', 0x50000, 0x51000, True),
+          ('worker', 'main', 0x50200, 0x50201, False)]
+print(unwind_capture(regions, rules, threads, [],
+                     capture_policy=policy)['recapture'][0][1:])
+# ('denied', ())
+
+# Fully allowed: the plan asks for exactly the missing page.
+policy = policy[:1]
+second = unwind_capture(regions, rules, threads, [], capture_policy=policy)
+print(second['recapture'][0][1:])   # ('request', (('main', 327680),))
+
+# The caller captures that page and re-runs with old + new pages.
+captured = page(0x50000, {0x100: 0x1801, 0x108: 0x51000})
+third = unwind_capture(regions, rules, threads, [captured])
+print(third['traces'][0][2])        # 'end'
+print(len(third['traces'][0][1]))   # 2
+```
+
+The full acceptance walkthrough (the boundary-PC signal/call chain, both recapture decisions over the same missing pages, and the 16,384-page run with its consumed-page count and peak RSS delta) is `python3 -B unwind_demo.py`; the runnable test suite is `python3 -B -m unittest test_unwind`.
+
 ## Run locally
 
 Requires Python 3.9+ and the standard library. The demo writes synthetic exports to a temporary directory and includes a wrong-build export.
@@ -225,6 +286,7 @@ python3 -m venv .venv
 .venv/bin/python -B protected_demo.py
 .venv/bin/python -B diagnose_demo.py
 .venv/bin/python -B bench_diagnose.py
+.venv/bin/python -B unwind_demo.py
 ```
 
 Expected demonstration output:

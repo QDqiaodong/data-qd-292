@@ -22,6 +22,16 @@ unknown/unmapped flags, maximal merge groups, and three-valued pair
 diagnostics (``same`` / ``different`` with the earliest offset witness /
 ``insufficient``).  It uses no symbol names and does not touch the legacy
 lookup entry points.
+
+``unwind_capture`` reconstructs the provable call chain of every crashed
+thread in one immutable incident snapshot.  The duty side supplies register
+state, exact-build mappings and a small set of unwind rules; stack pages
+arrive from an offline collector as a one-shot stream that may have gaps.
+Each thread is unwound only as far as the captured pages prove, and the
+companion recapture plan names the whole pages that would unlock the next
+recovery point, gated by a post-incident capture policy that may be
+narrower than the original collection.  Pages stream through a temporary
+file so a full 16,384-page capture never resides in memory.
 """
 import bisect
 import hashlib
@@ -1963,3 +1973,458 @@ def diagnose_capture(clock_bounds, observations, samples, *, pairs=()):
         'groups': group_tuple,
         'pairs': tuple(pair_results),
     }
+
+
+# --------------------------------------------------------------------------
+# One-shot stack-page unwinding with policy-gated recapture
+#
+# ``unwind_capture`` handles one immutable incident snapshot: exact-build
+# mappings, per-build unwind rules, crashed-thread register state and a
+# one-shot stream of captured stack pages.  A thread is unwound from its
+# crashed (top) frame towards its callers.  Every recovery step reads two
+# 8-byte little-endian words from the *current* stack: the saved PC at
+# ``sp + pc_delta`` and the saved SP at ``sp + sp_delta``.  A step is:
+#
+# * proven   - both words captured and every check passes: the next frame
+#              is appended;
+# * invalid  - the rule cannot run on this stack, a needed slot leaves the
+#              stack, or one *already obtained* word alone violates a check
+#              (unmappable saved PC, zero call return address, misaligned /
+#              out-of-stack / non-monotonic saved SP): the proven prefix is
+#              kept and the trace stops ``invalid-frame``;
+# * blocked  - no obtained word proves invalidity but one or both words
+#              were never captured: the trace stops ``missing-pages`` and
+#              names the missing ``(stack, base)`` pages.
+#
+# The recapture plan re-checks every missing page of a blocked thread
+# against ``capture_policy``: a page is requestable only when every byte is
+# covered by an allowed range and no byte falls in a denied range.  The
+# plan is all-or-nothing per thread - one denied page vetoes the whole
+# request.  The policy constrains new captures only; pages already
+# delivered unwind regardless.
+#
+# Pages are validated and spooled to a temporary file in a single pass, so
+# page-stream errors surface even when unwinding could have finished
+# earlier, an ``OSError`` raised by the page iterator keeps its class, and
+# a full 16,384-page capture (64 MiB) never resides in memory.
+# --------------------------------------------------------------------------
+
+_UNWIND_MAX_BUILDS = 64
+_UNWIND_MAX_RULES = 32_768
+_UNWIND_MAX_THREADS = 32
+_UNWIND_MAX_PAGES = 16_384
+_UNWIND_MAX_POLICY = 4_096
+_UNWIND_MAX_FRAMES = 256
+_UNWIND_PAGE = 4_096
+_UNWIND_MAX_DELTA = 4_096
+
+
+def _unwind_stack_interval(value, what):
+    """Validate a page-aligned non-empty half-open stack interval."""
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise ValueError('invalid ' + what)
+    start, end = value
+    if not _is_int(start) or not 0 <= start <= _MAX_U64:
+        raise ValueError('invalid ' + what)
+    if not _is_int(end) or not start < end <= _U64_END:
+        raise ValueError('invalid ' + what)
+    if start % _UNWIND_PAGE or end % _UNWIND_PAGE:
+        raise ValueError(what + ' must be page aligned')
+    return (start, end)
+
+
+def _unwind_validate_regions(regions):
+    if not isinstance(regions, (list, tuple)):
+        raise ValueError('invalid mapped regions')
+    if len(regions) > _MAX_REGIONS:
+        raise ValueError('too many mapped regions')
+    mapped = []
+    for region in regions:
+        try:
+            start = region.start
+            end = region.end
+            offset = region.offset
+            build = region.build
+        except AttributeError as exc:
+            raise ValueError('invalid mapped region') from exc
+        _require_u64(start, 'region start')
+        _require_u64(end, 'region end')
+        _require_u64(offset, 'region offset')
+        _require_build(build)
+        if not start < end:
+            raise ValueError('invalid mapped region')
+        # The last mapped byte's image offset must stay inside u64.
+        if offset + (end - start) > _U64_END:
+            raise ValueError('mapped region image offset leaves unsigned '
+                             '64-bit range')
+        mapped.append((start, end, offset, build))
+    mapped.sort(key=lambda row: row[0])
+    previous = 0
+    for row in mapped:
+        if row[0] < previous:
+            raise ValueError('overlapping mapped regions')
+        previous = row[1]
+    return mapped
+
+
+def _unwind_validate_rules(rules):
+    if not isinstance(rules, dict):
+        raise ValueError('invalid unwind rules')
+    if len(rules) > _UNWIND_MAX_BUILDS:
+        raise ValueError('too many unwind rule builds')
+    total = 0
+    compiled = {}
+    for build, rows in rules.items():
+        _require_build(build)
+        if not isinstance(rows, (list, tuple)):
+            raise ValueError('invalid unwind rule rows')
+        total += len(rows)
+        if total > _UNWIND_MAX_RULES:
+            raise ValueError('too many unwind rules')
+        entries = []
+        for row in rows:
+            if not isinstance(row, (list, tuple)) or len(row) != 5:
+                raise ValueError('invalid unwind rule row')
+            start, end, kind, pc_delta, sp_delta = row
+            _require_u64(start, 'rule start')
+            if not _is_int(end) or not start < end <= _U64_END:
+                raise ValueError('invalid unwind rule interval')
+            if kind == 'stop':
+                if pc_delta is not None or sp_delta is not None:
+                    raise ValueError('stop unwind rule carries word deltas')
+            elif kind == 'call' or kind == 'signal':
+                if not _is_int(pc_delta) or not _is_int(sp_delta) \
+                        or pc_delta == sp_delta \
+                        or pc_delta % 8 or sp_delta % 8 \
+                        or not 0 <= pc_delta <= _UNWIND_MAX_DELTA \
+                        or not 0 <= sp_delta <= _UNWIND_MAX_DELTA:
+                    raise ValueError('invalid unwind rule word deltas')
+            else:
+                raise ValueError('invalid unwind rule kind')
+            entries.append((start, end, kind, pc_delta, sp_delta))
+        entries.sort(key=lambda row: row[0])
+        previous = 0
+        for row in entries:
+            if row[0] < previous:
+                raise ValueError('overlapping unwind rule intervals')
+            previous = row[1]
+        compiled[build] = ([row[0] for row in entries], entries)
+    return compiled
+
+
+def _unwind_validate_threads(threads):
+    if not isinstance(threads, (list, tuple)) \
+            or not 1 <= len(threads) <= _UNWIND_MAX_THREADS:
+        raise ValueError('invalid thread rows')
+    compiled = []
+    seen = set()
+    for row in threads:
+        if not isinstance(row, (list, tuple)) or len(row) != 6:
+            raise ValueError('invalid thread row')
+        thread_id, pc, sp, active, main, alternate = row
+        _require_build(thread_id)  # thread ids use the build-id grammar
+        if thread_id in seen:
+            raise ValueError('duplicate thread identity')
+        seen.add(thread_id)
+        _require_u64(pc, 'thread program counter')
+        _require_u64(sp, 'thread stack pointer')
+        if sp % 8:
+            raise ValueError('thread stack pointer is not 8-byte aligned')
+        main_interval = _unwind_stack_interval(main, 'main stack')
+        if alternate is None:
+            alternate_interval = None
+        else:
+            alternate_interval = _unwind_stack_interval(
+                alternate, 'alternate stack')
+            if main_interval[0] < alternate_interval[1] \
+                    and alternate_interval[0] < main_interval[1]:
+                raise ValueError('thread stacks overlap')
+        if active == 'main':
+            active_interval = main_interval
+        elif active == 'alternate' and alternate_interval is not None:
+            active_interval = alternate_interval
+        else:
+            raise ValueError('invalid active stack')
+        if sp < active_interval[0] or sp + 8 > active_interval[1]:
+            raise ValueError('initial stack slot is outside the active stack')
+        compiled.append((thread_id, pc, sp, active,
+                         main_interval, alternate_interval))
+    return compiled
+
+
+def _unwind_validate_policy(capture_policy, thread_list, positions):
+    if not isinstance(capture_policy, (list, tuple)):
+        raise ValueError('invalid capture policy')
+    if len(capture_policy) > _UNWIND_MAX_POLICY:
+        raise ValueError('too many capture policy rows')
+    allows = {}
+    denies = {}
+    for row in capture_policy:
+        if not isinstance(row, (list, tuple)) or len(row) != 5:
+            raise ValueError('invalid capture policy row')
+        thread_id, stack, start, end, allowed = row
+        if not isinstance(allowed, bool):
+            raise ValueError('invalid capture policy flag')
+        if not isinstance(thread_id, str) or thread_id not in positions:
+            raise ValueError('invalid capture policy thread')
+        info = thread_list[positions[thread_id]]
+        if stack == 'main':
+            interval = info[4]
+        elif stack == 'alternate' and info[5] is not None:
+            interval = info[5]
+        else:
+            raise ValueError('invalid capture policy stack')
+        if not _is_int(start) or not _is_int(end) \
+                or not interval[0] <= start < end <= interval[1]:
+            raise ValueError('invalid capture policy range')
+        table = allows if allowed else denies
+        table.setdefault((positions[thread_id], stack), []).append((start, end))
+    return allows, denies
+
+
+def _unwind_pwrite_all(fd, data, offset):
+    view = memoryview(data)
+    while view:
+        written = os.pwrite(fd, view, offset)
+        view = view[written:]
+        offset += written
+
+
+def _unwind_ingest_pages(pages, thread_list, positions, fd):
+    """Validate and spool the one-shot page stream in a single pass.
+
+    Returns ``{packed_page_key: ordinal}``; page ``ordinal`` lives at file
+    offset ``ordinal * 4096``.  Any ``OSError`` raised by the iterator
+    itself propagates unchanged.
+    """
+    index = {}
+    count = 0
+    last_key = None
+    for row in pages:
+        if not isinstance(row, (list, tuple)) or len(row) != 4:
+            raise ValueError('invalid stack page row')
+        thread_id, stack, base, data = row
+        if not isinstance(thread_id, str) or thread_id not in positions:
+            raise ValueError('invalid stack page thread')
+        position = positions[thread_id]
+        info = thread_list[position]
+        if stack == 'main':
+            interval = info[4]
+            stack_bit = 1
+        elif stack == 'alternate' and info[5] is not None:
+            interval = info[5]
+            stack_bit = 0
+        else:
+            raise ValueError('invalid stack page stack')
+        if not _is_int(base) or base < 0 or base % _UNWIND_PAGE:
+            raise ValueError('invalid stack page base')
+        if base < interval[0] or base + _UNWIND_PAGE > interval[1]:
+            raise ValueError('stack page is outside its stack')
+        if type(data) is not bytes or len(data) != _UNWIND_PAGE:
+            raise ValueError('invalid stack page data')
+        # Stream order: threads input position, alternate before main,
+        # ascending page base; strictness also forbids repeats.
+        order_key = (position, stack_bit, base)
+        if last_key is not None and order_key <= last_key:
+            raise ValueError('stack pages are repeated or out of order')
+        last_key = order_key
+        if count >= _UNWIND_MAX_PAGES:
+            raise ValueError('too many stack pages')
+        key = (position * 2 + stack_bit) * _U64_END + base
+        _unwind_pwrite_all(fd, data, count * _UNWIND_PAGE)
+        index[key] = count
+        count += 1
+    return index
+
+
+def _unwind_read_word(index, fd, position, stack, address):
+    """Read one captured stack word, or ``None`` when its page is missing."""
+    base = address - address % _UNWIND_PAGE
+    stack_bit = 1 if stack == 'main' else 0
+    key = (position * 2 + stack_bit) * _U64_END + base
+    ordinal = index.get(key)
+    if ordinal is None:
+        return None
+    data = os.pread(fd, 8, ordinal * _UNWIND_PAGE + (address - base))
+    return struct.unpack('<Q', data)[0]
+
+
+def _unwind_find_region(mapped, region_starts, pc):
+    index = bisect.bisect_right(region_starts, pc) - 1
+    if index < 0:
+        return None
+    row = mapped[index]
+    if pc >= row[1]:
+        return None
+    return row
+
+
+def _unwind_find_rule(rule_map, build, image_offset):
+    entry = rule_map.get(build)
+    if entry is None:
+        return None
+    starts, rows = entry
+    index = bisect.bisect_right(starts, image_offset) - 1
+    if index < 0:
+        return None
+    row = rows[index]
+    if image_offset >= row[1]:
+        return None
+    return row
+
+
+def _unwind_recover(kind, pc_delta, sp_delta, info, position, cur_stack,
+                    cur_sp, mapped, region_starts, index, fd):
+    """Attempt one call/signal recovery step.
+
+    Returns ``('ok', next_state)``, ``('invalid',)`` or
+    ``('missing', missing_pages)``.  A single already-obtained word that
+    proves the step invalid decides ``invalid`` even when the other word
+    was never captured.
+    """
+    if kind == 'signal':
+        if cur_stack != 'alternate':
+            return ('invalid',)  # signal only returns alternate -> main
+        target = 'main'
+    else:
+        target = cur_stack
+    interval = info[4] if cur_stack == 'main' else info[5]
+    pc_addr = cur_sp + pc_delta
+    sp_addr = cur_sp + sp_delta
+    if pc_addr < interval[0] or pc_addr + 8 > interval[1] \
+            or sp_addr < interval[0] or sp_addr + 8 > interval[1]:
+        return ('invalid',)  # a needed word slot leaves the current stack
+    pc_word = _unwind_read_word(index, fd, position, cur_stack, pc_addr)
+    sp_word = _unwind_read_word(index, fd, position, cur_stack, sp_addr)
+    next_lookup = None
+    next_region = None
+    if pc_word is not None:
+        if kind == 'call':
+            if pc_word == 0:
+                return ('invalid',)  # call return address zero
+            next_lookup = pc_word - 1  # return address -> call site
+        else:
+            next_lookup = pc_word      # interrupted instruction address
+        next_region = _unwind_find_region(mapped, region_starts, next_lookup)
+        if next_region is None:
+            return ('invalid',)
+    if sp_word is not None:
+        target_interval = info[4] if target == 'main' else info[5]
+        if sp_word % 8 or sp_word < target_interval[0] \
+                or sp_word + 8 > target_interval[1]:
+            return ('invalid',)
+        if kind == 'call' \
+                and sp_word < cur_sp + max(pc_delta, sp_delta) + 8:
+            return ('invalid',)  # saved SP must clear both consumed slots
+    if pc_word is None or sp_word is None:
+        bases = set()
+        if pc_word is None:
+            bases.add(pc_addr - pc_addr % _UNWIND_PAGE)
+        if sp_word is None:
+            bases.add(sp_addr - sp_addr % _UNWIND_PAGE)
+        return ('missing', tuple((cur_stack, base) for base in sorted(bases)))
+    return ('ok', (target, sp_word, pc_word, next_lookup, next_region))
+
+
+def _unwind_thread(info, position, mapped, region_starts, rule_map, index, fd):
+    thread_id, pc, sp, active, _main, _alternate = info
+    region = _unwind_find_region(mapped, region_starts, pc)
+    if region is None:
+        return (thread_id, (), 'unmapped', ())
+    frames = []
+    cur_stack = active
+    cur_sp = sp
+    cur_raw = pc
+    cur_lookup = pc
+    while True:
+        start, _end, offset, build = region
+        image_offset = offset + cur_lookup - start
+        frames.append((cur_raw, cur_lookup, cur_sp, cur_stack,
+                       build, image_offset))
+        rule = _unwind_find_rule(rule_map, build, image_offset)
+        if rule is None:
+            return (thread_id, tuple(frames), 'no-rule', ())
+        _start, _rule_end, kind, pc_delta, sp_delta = rule
+        if kind == 'stop':
+            return (thread_id, tuple(frames), 'end', ())
+        if len(frames) >= _UNWIND_MAX_FRAMES:
+            # The 256th frame's recovery step is never inspected.
+            return (thread_id, tuple(frames), 'limit', ())
+        outcome = _unwind_recover(kind, pc_delta, sp_delta, info, position,
+                                  cur_stack, cur_sp, mapped, region_starts,
+                                  index, fd)
+        tag = outcome[0]
+        if tag == 'invalid':
+            return (thread_id, tuple(frames), 'invalid-frame', ())
+        if tag == 'missing':
+            return (thread_id, tuple(frames), 'missing-pages', outcome[1])
+        cur_stack, cur_sp, cur_raw, cur_lookup, region = outcome[1]
+
+
+def _unwind_page_permitted(allows, denies, key, base):
+    """Whether one whole page may be (re)captured under the policy."""
+    hi = base + _UNWIND_PAGE
+    for start, end in denies.get(key, ()):
+        if start < hi and base < end:
+            return False  # one denied byte vetoes the page
+    position = base
+    for start, end in sorted(allows.get(key, ())):
+        if end <= position:
+            continue
+        if start > position:
+            return False  # an uncovered byte gap
+        position = end
+        if position >= hi:
+            return True
+    return position >= hi
+
+
+def unwind_capture(regions, rules, threads, pages, *, capture_policy=()):
+    """Unwind every crashed thread of one immutable incident snapshot.
+
+    ``regions`` are the exact-build mappings, ``rules`` maps build IDs to
+    unwind rule rows, ``threads`` carries the crashed threads' register
+    state and declared stacks, and ``pages`` is a one-shot iterable of
+    already captured stack pages.  ``capture_policy`` constrains only new
+    captures: a missing page may be requested only when every byte is
+    covered by an allowed range and no byte falls in a denied range.
+
+    Returns ``{'traces': (...), 'recapture': (...)}`` with one entry per
+    thread in input order.  Invalid metadata or page-stream content raises
+    ``ValueError`` (even when unwinding could have finished first); an
+    ``OSError`` from the page iterator keeps its class and fails the whole
+    batch.  The call is stateless: re-invoke it with the original pages
+    plus newly captured ones to continue a blocked trace.
+    """
+    mapped = _unwind_validate_regions(regions)
+    rule_map = _unwind_validate_rules(rules)
+    thread_list = _unwind_validate_threads(threads)
+    positions = {info[0]: index for index, info in enumerate(thread_list)}
+    allows, denies = _unwind_validate_policy(capture_policy, thread_list,
+                                             positions)
+    region_starts = [row[0] for row in mapped]
+    stream = tempfile.TemporaryFile(prefix='.unwind-pages-')
+    try:
+        fd = stream.fileno()
+        index = _unwind_ingest_pages(pages, thread_list, positions, fd)
+        traces = []
+        recapture = []
+        for position, info in enumerate(thread_list):
+            trace = _unwind_thread(info, position, mapped, region_starts,
+                                   rule_map, index, fd)
+            traces.append(trace)
+            if trace[2] == 'missing-pages':
+                missing = trace[3]
+                permitted = all(
+                    _unwind_page_permitted(allows, denies, (position, stack),
+                                           base)
+                    for stack, base in missing)
+                if permitted:
+                    recapture.append((info[0], 'request', missing))
+                else:
+                    recapture.append((info[0], 'denied', ()))
+            else:
+                recapture.append((info[0], 'none', ()))
+        return {'traces': tuple(traces), 'recapture': tuple(recapture)}
+    finally:
+        stream.close()
