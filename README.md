@@ -342,6 +342,109 @@ for row in capture.plan(subscriptions):
 
 The acceptance walkthrough (shared PC sources, both subscriptions' ranges and coverage, the missing-parent plan before and after repair, and the scale fixture's filter counts with time and peak RSS) is `python3 -B rewrite_demo.py`; the runnable test suite is `python3 -B -m unittest test_rewrite`.
 
+## Incremental symbol archives for an isolated duty station
+
+An isolated duty station can only pull data from the publisher in catalog-sized scopes. Re-packing an archive moves range boundaries whenever a symbol is prepended or addresses shift, even though most name records are unchanged. `build_symbol_delta` reuses the records already installed at the receiver so only genuinely new records cross the wire, and `SymbolDeltaStore` installs them resumably behind immutable snapshots.
+
+The reuse unit is one **complete name record**: the two-byte little-endian length prefix plus the UTF-8 name. Two records are the same when their full length and SHA-256 match; their addresses, catalog line numbers and archive range positions may all differ.
+
+### Publishing a delta
+
+`build_symbol_delta(base, target, destination) -> dict` takes two `(build, catalog, read_at)` editions from `pack_export` (two issuances of the same build) and a local `destination` file for the new records.
+
+* It walks the target catalog in range order and record order. A record present in the base edition becomes a `('copy', length, source_range, source_record)` reference; when a record occurs at several base positions the smallest `(range, record)` pair wins. Records absent from the base are written to `destination` once, in first-appearance order, even when repeated in the target — so a whole target range that no longer aligns byte-for-byte still costs nothing for the records it shares.
+* Each catalog-declared range of each edition is read **at most once**; range continuity, range digests, build identity and full record formatting are all verified (including base ranges that end up unreferenced). On failure the existing `destination` bytes are untouched and the temporary output is removed.
+* The returned manifest has `base`/`target` (lower-case SHA-256 hex of the raw catalog bytes), `ranges` (one tuple of descriptors per target range) and `literals` (rows of `(offset, length, digest)` into the record file). Indexes are zero-based and `length` includes the prefix. Empty archives and empty transfer files are valid; integer fields reject booleans; limits mirror `pack_export` (at most 65,536 target records, 8,192 target ranges and 65,536 new records).
+
+### Installing and reading at the duty station
+
+`SymbolDeltaStore(path)` owns a dedicated directory that persists across instances and processes.
+
+* `bootstrap(build, catalog, read_at)` validates and installs the first edition, returning the catalog SHA-256. A second bootstrap on an initialized store raises `ValueError`; a failed bootstrap leaves no openable partial version and can be retried.
+* `apply(build, catalog, delta, fetch)` installs a new edition and returns the target catalog SHA-256. `catalog` is the independently delivered, trusted target catalog; `delta` is the publisher's manifest (the JSON round-trip list form is accepted too); `fetch(offset, count)` reads the literal record file with the same exact-length/`OSError` contract as `read_at`. Manifest structure, counts, target-catalog binding, current-base binding, copy references and per-range length totals are all checked **before** `fetch` is ever called, so a manifest built against another catalog — even one with the same build name — is rejected without a transfer. Copy records come from the local base; every assembled target range is then re-verified by digest and record format, and only a fully verified edition becomes active.
+* Each new literal is verified (length, format, digest) and durably placed before the next one is requested. If the process dies, reopening and re-applying the **same** manifest resumes and asks only for records not yet verified; a different valid manifest discards the unfinished intermediate data and starts fresh — identical record offsets never count as the same manifest. Short reads, wrong result types, bad digests or an uncomposable target raise `SymbolDeltaIntegrityError` (a `ValueError` subclass); plain argument/binding errors raise `ValueError`; underlying `OSError` values propagate unchanged. A failed or killed install never lets a new reader observe a half edition, and previously valid snapshots keep reading correctly.
+* `snapshot()` is a context manager yielding `(build, catalog, read_at)` that composes directly into `PackedSymbolLookup({build: (catalog, read_at)})`; `read_at` serves exactly the catalog's complete ranges. A snapshot pins one immutable edition: it keeps reading its own bytes across later installs, while a newly opened snapshot sees only the new edition. At most eight snapshots may be open at once; entering without an active version raises `ValueError`. An install may proceed while snapshots of the **currently active** edition are open, but while a snapshot pins an already superseded edition the next install is refused with `RuntimeError` before any `fetch`; when that last old snapshot exits, the next install is allowed and the superseded body storage is released. Process exit simply ends that process's snapshots.
+* Disk use stays bounded: with an install in flight or an old snapshot open, the sum of logical file lengths (each inode counted once, including hard links, temp files and logs) is at most `B_old + B_new + 4 MiB + 24·(N_old + N_new)`; with a single active version and no pending transfer it is at most `B + 4 MiB + 24·N`. Two editions with different catalogs but identical records still satisfy the bounds. The publisher-side build streams one 16 KiB range at a time, so two ~30 MiB editions add under 48 MiB of peak RSS.
+
+### Minimal runnable example: interrupt, resume, then close the old snapshot
+
+```python
+import json
+import tempfile
+from pathlib import Path
+
+from symbols import (PackedSymbolLookup, Region, SymbolDeltaStore,
+                     build_symbol_delta, pack_export)
+
+build = 'build-demo'
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+
+    def pack(label, rows):
+        source = root / (label + '.json')
+        source.write_text(json.dumps({'build': build, 'symbols': rows}))
+        body = root / (label + '.body')
+        catalog = pack_export(build, source, body)
+        return catalog, body.read_bytes()
+
+    base_catalog, base_payload = pack('base', [
+        [i * 0x1000, i * 0x1000 + 0x800, 'fn_%04d_base' % i]
+        for i in range(12)])
+    # A new leading symbol and one renamed symbol; the rest are unchanged.
+    target_catalog, target_payload = pack('target', [
+        [0x1000, 0x1800, 'fn_lead'],
+    ] + [[(i + 2) * 0x1000, (i + 2) * 0x1000 + 0x800,
+          ('fn_repl' if i == 4 else 'fn_%04d_base' % i)]
+         for i in range(12)])
+
+    records = root / 'new-records.bin'
+    delta = build_symbol_delta(
+        (build, base_catalog, lambda o, c: base_payload[o:o + c]),
+        (build, target_catalog, lambda o, c: target_payload[o:o + c]),
+        records)
+    literal_file = records.read_bytes()
+
+    store = SymbolDeltaStore(root / 'station')
+    (root / 'station').mkdir()
+    store.bootstrap(build, base_catalog,
+                    lambda o, c: base_payload[o:o + c])
+
+    # First transfer attempt loses the connection partway through.
+    calls = []
+
+    def flaky_fetch(offset, count):
+        calls.append((offset, count))
+        if len(calls) == 2:
+            raise OSError('connection reset by peer')
+        return literal_file[offset:offset + count]
+
+    try:
+        store.apply(build, target_catalog, delta, flaky_fetch)
+    except OSError:
+        pass  # the active base edition stays fully readable
+
+    # Re-apply the SAME manifest: already-saved records are not requested
+    # again, so only the still-missing literal is fetched this time.
+    calls.clear()
+    store.apply(build, target_catalog, delta,
+                lambda o, c: literal_file[o:o + c])
+    print('resume fetched:', calls)
+
+    # Hold an old snapshot open across the next install; both generations
+    # resolve the same PC according to their own catalog and body.
+    with store.snapshot() as (build_id, old_catalog, old_read):
+        with store.snapshot() as (_, new_catalog, new_read):
+            new_lookup = PackedSymbolLookup({build_id: (new_catalog, new_read)})
+            region = Region(0, 0x100000, 0, build_id)
+            frame = new_lookup.resolve(
+                [region], [(6 * 0x1000 + 2, True)], max_bytes=192 << 10)[0]
+            print(frame.symbol, '+', frame.displacement)
+    # After this block the old snapshot is closed; reopening the store
+    # releases the superseded edition's body storage on the next install.
+```
+
+The full walkthrough (publisher ledger, a simulated mid-transfer `OSError`, an integrity rejection of corrupt pending bytes, resume request accounting, and two snapshots resolving one PC to different names) is `python3 -B delta_demo.py`; the runnable suites are `python3 -B -m unittest test_delta` and the 60,000-symbol RSS/disk scale gate `python3 -B -m unittest test_delta_scale`.
+
 ## Run locally
 
 Requires Python 3.9+ and the standard library. The demo writes synthetic exports to a temporary directory and includes a wrong-build export.
@@ -356,6 +459,9 @@ python3 -m venv .venv
 .venv/bin/python -B bench_diagnose.py
 .venv/bin/python -B unwind_demo.py
 .venv/bin/python -B rewrite_demo.py
+.venv/bin/python -B delta_demo.py
+.venv/bin/python -B -m unittest test_delta
+.venv/bin/python -B -m unittest test_delta_scale
 ```
 
 Expected demonstration output:

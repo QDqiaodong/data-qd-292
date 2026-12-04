@@ -51,6 +51,7 @@ import re
 import shutil
 import struct
 import tempfile
+import threading
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -2882,3 +2883,875 @@ class RewriteCapture:
             return (reader_id, 'slot-limit', (), needed_slots, tuple(coverage))
         return (reader_id, 'ready', tuple(merged), needed_slots,
                 tuple(coverage))
+
+
+# --------------------------------------------------------------------------
+# Incremental symbol archives
+#
+# ``build_symbol_delta`` compares two ``pack_export`` editions of one build
+# and emits a manifest plus a literal record file.  The reuse unit is one
+# complete name record (two-byte little-endian length prefix plus UTF-8
+# name): records with identical length and SHA-256 are referenced from the
+# base edition even when their addresses, catalog line numbers or archive
+# range positions moved.
+#
+# ``SymbolDeltaStore`` installs such deltas at an isolated duty station.
+# Literals are durably spooled one record at a time into a pre-allocated
+# staging body at their final offsets, so an interrupted transfer resumes
+# without re-requesting verified records.  A version becomes active only
+# after every target range re-verifies; ``snapshot()`` pins one immutable
+# edition whose reader keeps working across later installs.
+# --------------------------------------------------------------------------
+
+_DELTA_MAX_TARGET_RECORDS = 65_536
+_DELTA_MAX_TARGET_RANGES = 8_192
+_DELTA_MAX_LITERALS = 65_536
+
+_STORE_META = 'meta.json'
+_STORE_VERSIONS = 'versions'
+_STORE_STAGING = 'staging'
+_STORE_CATALOG = 'catalog.bin'
+_STORE_BODY = 'body.bin'
+_STORE_MANIFEST = 'manifest.bin'
+_STORE_STATE = 'state.bin'
+_STORE_SNAPSHOT_LIMIT = 8
+_STORE_STATE_MAGIC = b'SDLSTA1\x00'
+_STORE_MANIFEST_MAGIC = b'SDLMAN1\x00'
+_STORE_DELTA_U32 = struct.Struct('>I')
+_STORE_DELTA_U16 = struct.Struct('>H')
+_STORE_DELTA_U8 = struct.Struct('>B')
+_HEX64_RE = re.compile('[0-9a-f]{64}')
+
+
+class SymbolDeltaIntegrityError(ValueError):
+    """A delta payload failed a content-level integrity check.
+
+    Covers short reads, wrong result types, bad digests, malformed name
+    records and any failure to compose a trustworthy target range.  Plain
+    argument or manifest-structure errors stay ``ValueError``; underlying
+    ``OSError`` instances propagate unchanged.
+    """
+
+
+def _delta_require_int(value, what):
+    if type(value) is not int:
+        raise ValueError('invalid ' + what)
+    return value
+
+
+def _catalog_identity(catalog_bytes):
+    """Strictly parse a catalog and prove its body ranges tile contiguously."""
+    data = bytes(catalog_bytes)
+    try:
+        magic, version, build_len, _reserved, _n_ranges, _n_symbols = \
+            _CATALOG_HEADER.unpack_from(data)
+    except struct.error as exc:
+        raise SymbolDeltaIntegrityError('invalid symbol catalog header') from exc
+    if magic != _MAGIC or version != _VERSION:
+        raise SymbolDeltaIntegrityError('invalid symbol catalog magic or version')
+    position = _CATALOG_HEADER.size
+    try:
+        build = data[position:position + build_len].decode('ascii')
+    except UnicodeDecodeError as exc:
+        raise SymbolDeltaIntegrityError('invalid catalog build identity') from exc
+    if not _valid_build(build):
+        raise SymbolDeltaIntegrityError('invalid catalog build identity')
+    catalog = _parse_catalog(data, build)
+    if catalog is None:
+        raise SymbolDeltaIntegrityError('invalid symbol catalog')
+    cursor = 0
+    for offset, length in zip(catalog.offsets, catalog.lengths):
+        if offset != cursor:
+            raise SymbolDeltaIntegrityError(
+                'catalog ranges are not contiguous in the archive body')
+        cursor += length
+    return build, catalog
+
+
+def _delta_read_full(read_at, offset, count, what):
+    """Read exactly ``count`` bytes; short/mistyped reads are integrity faults."""
+    try:
+        data = read_at(offset, count)
+    except (SymbolDeltaIntegrityError, OSError):
+        raise
+    except Exception as exc:
+        raise SymbolDeltaIntegrityError(
+            'invalid ' + what + ' reader result') from exc
+    if type(data) is not bytes or len(data) != count:
+        raise SymbolDeltaIntegrityError('short or mistyped ' + what + ' read')
+    return data
+
+
+def _delta_check_record(data, position):
+    """Validate one length-prefixed name record; return its full length."""
+    if position + 2 > len(data):
+        raise SymbolDeltaIntegrityError('truncated name record')
+    name_len = struct.unpack_from('<H', data, position)[0]
+    record_len = name_len + 2
+    if name_len < 1 or position + record_len > len(data):
+        raise SymbolDeltaIntegrityError('invalid name record length')
+    try:
+        name = data[position + 2:position + record_len].decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise SymbolDeltaIntegrityError(
+            'name record is not valid UTF-8') from exc
+    if not name:
+        raise SymbolDeltaIntegrityError('empty symbol name record')
+    return record_len
+
+
+def _delta_iter_records(payload, expected_count):
+    """Yield ``(offset, length, record_bytes, digest)`` for a whole range."""
+    position = 0
+    total = len(payload)
+    count = 0
+    while position < total:
+        record_len = _delta_check_record(payload, position)
+        record = bytes(payload[position:position + record_len])
+        yield position, record_len, record, hashlib.sha256(record).digest()
+        position += record_len
+        count += 1
+    if position != total:
+        raise SymbolDeltaIntegrityError('range is not tiled by name records')
+    if count != expected_count:
+        raise SymbolDeltaIntegrityError(
+            'range record count does not match its catalog')
+
+
+def _unpack_edition(edition, what):
+    if not isinstance(edition, (tuple, list)) or len(edition) != 3:
+        raise ValueError('invalid ' + what + ' edition')
+    build, catalog, read_at = edition
+    _require_build(build)
+    if not isinstance(catalog, (bytes, bytearray, memoryview)):
+        raise ValueError('invalid ' + what + ' catalog')
+    if not callable(read_at):
+        raise ValueError('invalid ' + what + ' reader')
+    catalog_bytes = bytes(catalog)
+    parsed_build, parsed = _catalog_identity(catalog_bytes)
+    if parsed_build != build:
+        raise SymbolDeltaIntegrityError(
+            what + ' catalog build identity mismatch')
+    return catalog_bytes, parsed, read_at
+
+
+def build_symbol_delta(base, target, destination):
+    """Build an incremental manifest and literal record file.
+
+    ``base`` and ``target`` are ``(build, catalog, read_at)`` editions from
+    ``pack_export``.  Each catalog-declared range of each edition is read at
+    most once.  Records shared by digest and length are referenced from the
+    base edition (smallest range/record position wins); every other target
+    record is written to ``destination`` once, in first-appearance order.
+    On failure the existing ``destination`` bytes are untouched and the
+    temporary output is removed.
+    """
+    base_catalog_bytes, base_cat, base_read = _unpack_edition(base, 'base')
+    target_catalog_bytes, target_cat, target_read = _unpack_edition(
+        target, 'target')
+    if len(target_cat.first) > _DELTA_MAX_TARGET_RANGES:
+        raise ValueError('delta describes too many target ranges')
+    if len(target_cat.starts) > _DELTA_MAX_TARGET_RECORDS:
+        raise ValueError('delta describes too many target records')
+
+    destination_path = Path(destination)
+    if not destination_path.parent.is_dir():
+        raise ValueError('delta destination parent directory must exist')
+
+    # Index every reusable base record by (full length, digest).  Each base
+    # range is read exactly once and fully verified before it contributes.
+    base_index = {}
+    for holder, (offset, length, digest, count) in enumerate(zip(
+            base_cat.offsets, base_cat.lengths, base_cat.digests,
+            base_cat.counts)):
+        chunk = _delta_read_full(base_read, offset, length, 'base range')
+        if hashlib.sha256(chunk).digest() != digest:
+            raise SymbolDeltaIntegrityError('base range digest mismatch')
+        for record_index, (_rec_offset, record_len, record,
+                           record_digest) in enumerate(
+                _delta_iter_records(chunk, count)):
+            key = (record_len, record_digest)
+            if key not in base_index:
+                base_index[key] = (holder, record_index)
+
+    handle, temporary = tempfile.mkstemp(
+        prefix='.symbol-delta-', suffix='.tmp',
+        dir=str(destination_path.parent))
+    ranges_out = []
+    literals = []
+    literal_index = {}
+    total_target_records = 0
+    try:
+        with os.fdopen(handle, 'wb') as stream:
+            literal_cursor = 0
+            for holder, (offset, length, digest, count) in enumerate(zip(
+                    target_cat.offsets, target_cat.lengths,
+                    target_cat.digests, target_cat.counts)):
+                chunk = _delta_read_full(target_read, offset, length,
+                                         'target range')
+                if hashlib.sha256(chunk).digest() != digest:
+                    raise SymbolDeltaIntegrityError(
+                        'target range digest mismatch')
+                descriptors = []
+                for record_index, (_rec_offset, record_len, record,
+                                   record_digest) in enumerate(
+                        _delta_iter_records(chunk, count)):
+                    total_target_records += 1
+                    if total_target_records > _DELTA_MAX_TARGET_RECORDS:
+                        raise ValueError(
+                            'delta describes too many target records')
+                    key = (record_len, record_digest)
+                    source = base_index.get(key)
+                    if source is not None:
+                        descriptors.append(
+                            ('copy', record_len, source[0], source[1]))
+                        continue
+                    literal_row = literal_index.get(key)
+                    if literal_row is None:
+                        stream.write(record)
+                        literal_row = len(literals)
+                        literals.append((literal_cursor, record_len,
+                                         record_digest.hex()))
+                        literal_index[key] = literal_row
+                        literal_cursor += record_len
+                        if len(literals) > _DELTA_MAX_LITERALS:
+                            raise ValueError('delta contains too many '
+                                             'new records')
+                    descriptors.append(
+                        ('literal', record_len, literal_row))
+                if sum(item[1] for item in descriptors) != length:
+                    raise SymbolDeltaIntegrityError(
+                        'target range is not fully described by the delta')
+                ranges_out.append(tuple(descriptors))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, str(destination_path))
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+    return {
+        'base': hashlib.sha256(base_catalog_bytes).hexdigest(),
+        'target': hashlib.sha256(target_catalog_bytes).hexdigest(),
+        'ranges': tuple(ranges_out),
+        'literals': tuple(literals),
+    }
+
+
+def _validate_delta_manifest(delta):
+    """Validate the public manifest shape (lists from JSON round trips too)."""
+    if not isinstance(delta, dict):
+        raise ValueError('invalid delta manifest')
+    for key in ('base', 'target', 'ranges', 'literals'):
+        if key not in delta:
+            raise ValueError('delta manifest is missing ' + key)
+    base_hex = delta['base']
+    target_hex = delta['target']
+    if not isinstance(base_hex, str) or _HEX64_RE.fullmatch(base_hex) is None:
+        raise ValueError('invalid delta base digest')
+    if not isinstance(target_hex, str) or \
+            _HEX64_RE.fullmatch(target_hex) is None:
+        raise ValueError('invalid delta target digest')
+
+    raw_literals = delta['literals']
+    if not isinstance(raw_literals, (list, tuple)):
+        raise ValueError('invalid delta literals')
+    if len(raw_literals) > _DELTA_MAX_LITERALS:
+        raise ValueError('delta contains too many new records')
+    literals = []
+    cursor = 0
+    for row in raw_literals:
+        if not isinstance(row, (list, tuple)) or len(row) != 3:
+            raise ValueError('invalid delta literal row')
+        offset, length, digest_hex = row
+        _delta_require_int(offset, 'literal offset')
+        _delta_require_int(length, 'literal length')
+        if offset < 0 or offset != cursor:
+            raise ValueError('delta literals are not contiguous')
+        if not 3 <= length <= _MAX_NAME_BYTES + 2:
+            raise ValueError('invalid delta literal length')
+        if not isinstance(digest_hex, str) or \
+                _HEX64_RE.fullmatch(digest_hex) is None:
+            raise ValueError('invalid delta literal digest')
+        literals.append((offset, length, digest_hex))
+        cursor += length
+
+    raw_ranges = delta['ranges']
+    if not isinstance(raw_ranges, (list, tuple)):
+        raise ValueError('invalid delta ranges')
+    if len(raw_ranges) > _DELTA_MAX_TARGET_RANGES:
+        raise ValueError('delta describes too many target ranges')
+    ranges_out = []
+    range_sums = []
+    total_records = 0
+    for descriptors in raw_ranges:
+        if not isinstance(descriptors, (list, tuple)) or not descriptors:
+            raise ValueError('invalid delta range descriptor list')
+        out = []
+        range_sum = 0
+        for desc in descriptors:
+            if not isinstance(desc, (list, tuple)):
+                raise ValueError('invalid delta descriptor')
+            kind = desc[0]
+            if kind == 'copy':
+                if len(desc) != 4:
+                    raise ValueError('invalid delta copy descriptor')
+                _, length, source_range, source_record = desc
+                _delta_require_int(length, 'copy length')
+                _delta_require_int(source_range, 'copy source range')
+                _delta_require_int(source_record, 'copy source record')
+                if not 3 <= length <= _MAX_NAME_BYTES + 2 \
+                        or source_range < 0 or source_record < 0:
+                    raise ValueError('invalid delta copy descriptor')
+                out.append(('copy', length, source_range, source_record))
+            elif kind == 'literal':
+                if len(desc) != 3:
+                    raise ValueError('invalid delta literal descriptor')
+                _, length, index = desc
+                _delta_require_int(length, 'literal descriptor length')
+                _delta_require_int(index, 'literal index')
+                if not 3 <= length <= _MAX_NAME_BYTES + 2:
+                    raise ValueError('invalid delta literal descriptor')
+                if not 0 <= index < len(literals):
+                    raise ValueError('delta literal index is out of range')
+                if length != literals[index][1]:
+                    raise ValueError(
+                        'delta literal length does not match its row')
+                out.append(('literal', length, index))
+            else:
+                raise ValueError('invalid delta descriptor kind')
+            range_sum += length
+            total_records += 1
+        ranges_out.append(tuple(out))
+        range_sums.append(range_sum)
+    if total_records > _DELTA_MAX_TARGET_RECORDS:
+        raise ValueError('delta describes too many target records')
+    normalized = {
+        'base': base_hex,
+        'target': target_hex,
+        'ranges': tuple(ranges_out),
+        'literals': tuple(literals),
+    }
+    return normalized, tuple(range_sums)
+
+
+def _encode_manifest(delta):
+    """Compact binary encoding of a normalized manifest (staging bookkeeping."""
+    out = bytearray(_STORE_MANIFEST_MAGIC)
+    out += bytes.fromhex(delta['base'])
+    out += bytes.fromhex(delta['target'])
+    out += _STORE_DELTA_U32.pack(len(delta['ranges']))
+    for descriptors in delta['ranges']:
+        out += _STORE_DELTA_U32.pack(len(descriptors))
+        for desc in descriptors:
+            if desc[0] == 'copy':
+                _, length, source_range, source_record = desc
+                out += _STORE_DELTA_U8.pack(0)
+                out += _STORE_DELTA_U16.pack(length)
+                out += _STORE_DELTA_U16.pack(source_range)
+                out += _STORE_DELTA_U16.pack(source_record)
+            else:
+                _, length, index = desc
+                out += _STORE_DELTA_U8.pack(1)
+                out += _STORE_DELTA_U16.pack(length)
+                out += _STORE_DELTA_U32.pack(index)
+    out += _STORE_DELTA_U32.pack(len(delta['literals']))
+    for offset, length, digest_hex in delta['literals']:
+        out += _STORE_DELTA_U32.pack(offset)
+        out += _STORE_DELTA_U16.pack(length)
+        out += bytes.fromhex(digest_hex)
+    return bytes(out)
+
+
+def _pwrite_all(fd, data, offset):
+    view = memoryview(data)
+    while view:
+        written = os.pwrite(fd, view, offset)
+        view = view[written:]
+        offset += written
+
+
+class _DeltaSnapshot:
+    """One immutable pinned edition; the body file stays readable while open."""
+
+    __slots__ = ('version', 'build', 'catalog', 'body_path', 'fd', 'ranges')
+
+    def __init__(self, version, build, catalog, body_path, offsets, lengths):
+        self.version = version
+        self.build = build
+        self.catalog = catalog
+        self.body_path = body_path
+        self.fd = os.open(str(body_path), os.O_RDONLY)
+        self.ranges = frozenset(zip(offsets, lengths))
+
+    def read_at(self, offset, count):
+        if type(offset) is not int or type(count) is not int \
+                or offset < 0 or count <= 0:
+            raise ValueError('invalid snapshot read request')
+        if (offset, count) not in self.ranges:
+            raise ValueError('snapshot reads only complete catalog ranges')
+        data = os.pread(self.fd, count, offset)
+        if len(data) != count:
+            raise SymbolDeltaIntegrityError('short snapshot body read')
+        return data
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+
+class _PendingSnapshot:
+    """Context manager returned by :meth:`SymbolDeltaStore.snapshot`."""
+
+    __slots__ = ('_store', '_snapshot')
+
+    def __init__(self, store):
+        self._store = store
+        self._snapshot = None
+
+    def __enter__(self):
+        self._snapshot = self._store._open_snapshot()
+        snap = self._snapshot
+        return snap.build, snap.catalog, snap.read_at
+
+    def __exit__(self, exc_type, exc, traceback):
+        snap = self._snapshot
+        if snap is None:
+            return False
+        self._snapshot = None
+        self._store._release_snapshot(snap)
+        return False
+
+
+class SymbolDeltaStore:
+    """Persistent, resumable delta-installation store in a local directory."""
+
+    def __init__(self, path):
+        root = Path(path)
+        if not root.is_dir():
+            raise ValueError('store path must be an existing directory')
+        self._root = root
+        self._lock = threading.RLock()
+        self._versions_dir = root / _STORE_VERSIONS
+        self._staging_dir = root / _STORE_STAGING
+        self._versions_dir.mkdir(exist_ok=True)
+        self._staging_dir.mkdir(exist_ok=True)
+        self._refs = {}
+        meta_path = root / _STORE_META
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding='utf-8'))
+            except (OSError, ValueError) as exc:
+                raise ValueError('corrupt symbol delta store metadata') from exc
+            if not isinstance(meta, dict) or not isinstance(
+                    meta.get('active'), (str, type(None))):
+                raise ValueError('corrupt symbol delta store metadata')
+            if meta['active'] is not None and not (
+                    self._versions_dir / meta['active'] /
+                    _STORE_CATALOG).is_file():
+                raise ValueError('active symbol version is missing on disk')
+            self._meta = meta
+        else:
+            self._meta = {'active': None}
+            self._write_meta()
+        # Unfinished staging transfers are deliberately preserved across
+        # reopen so the same manifest can resume; superseded version
+        # directories are reclaimed when their last snapshot is released.
+        # Nothing here is removed eagerly: another process may still hold a
+        # snapshot (with an open body fd) of a non-active edition.
+
+    def _write_meta(self):
+        temporary = self._root / ('.' + _STORE_META + '.tmp')
+        temporary.write_text(json.dumps(self._meta, sort_keys=True),
+                             encoding='utf-8')
+        os.replace(str(temporary), str(self._root / _STORE_META))
+
+    def _active_version(self):
+        return self._meta.get('active')
+
+    def _version_dir(self, version):
+        return self._versions_dir / version
+
+    def _open_snapshot(self):
+        with self._lock:
+            version = self._active_version()
+            if version is None:
+                raise ValueError('no active symbol version')
+            if sum(self._refs.values()) >= _STORE_SNAPSHOT_LIMIT:
+                raise RuntimeError('too many open symbol snapshots')
+            directory = self._version_dir(version)
+            catalog_bytes = (directory / _STORE_CATALOG).read_bytes()
+            build, catalog = _catalog_identity(catalog_bytes)
+            snapshot = _DeltaSnapshot(
+                version, build, catalog_bytes,
+                directory / _STORE_BODY, catalog.offsets, catalog.lengths)
+            self._refs[version] = self._refs.get(version, 0) + 1
+            return snapshot
+
+    def _release_snapshot(self, snapshot):
+        with self._lock:
+            version = snapshot.version
+            snapshot.close()
+            remaining = self._refs.get(version, 1) - 1
+            if remaining <= 0:
+                self._refs.pop(version, None)
+                if version != self._active_version():
+                    # Last reader gone: release the superseded edition's body.
+                    shutil.rmtree(str(self._version_dir(version)),
+                                  ignore_errors=True)
+            else:
+                self._refs[version] = remaining
+
+    def snapshot(self):
+        """Return a context manager yielding ``(build, catalog, read_at)``."""
+        return _PendingSnapshot(self)
+
+    def bootstrap(self, build, catalog, read_at):
+        """Validate and install the first edition; return its catalog digest."""
+        _require_build(build)
+        if not isinstance(catalog, (bytes, bytearray, memoryview)):
+            raise ValueError('invalid symbol catalog')
+        if not callable(read_at):
+            raise ValueError('invalid symbol reader')
+        catalog_bytes = bytes(catalog)
+        parsed_build, parsed_catalog = _catalog_identity(catalog_bytes)
+        if parsed_build != build:
+            raise SymbolDeltaIntegrityError(
+                'bootstrap catalog build identity mismatch')
+        with self._lock:
+            if self._active_version() is not None:
+                raise ValueError('symbol store is already initialized')
+
+        temporary_dir = Path(tempfile.mkdtemp(
+            prefix='.bootstrap-', dir=str(self._versions_dir)))
+        try:
+            body_path = temporary_dir / _STORE_BODY
+            with open(body_path, 'wb') as stream:
+                for offset, length, digest, count in zip(
+                        parsed_catalog.offsets, parsed_catalog.lengths,
+                        parsed_catalog.digests, parsed_catalog.counts):
+                    chunk = _delta_read_full(read_at, offset, length,
+                                             'bootstrap range')
+                    if hashlib.sha256(chunk).digest() != digest:
+                        raise SymbolDeltaIntegrityError(
+                            'bootstrap range digest mismatch')
+                    # Iterating every record validates the full record
+                    # formatting of the whole range.
+                    for _ in _delta_iter_records(chunk, count):
+                        pass
+                    stream.write(chunk)
+                stream.flush()
+                os.fsync(stream.fileno())
+            catalog_path = temporary_dir / _STORE_CATALOG
+            catalog_path.write_bytes(catalog_bytes)
+            catalog_file = os.open(str(catalog_path), os.O_RDONLY)
+            try:
+                os.fsync(catalog_file)
+            finally:
+                os.close(catalog_file)
+
+            version = 'v-' + hashlib.sha256(catalog_bytes).hexdigest()[:16]
+            final_dir = self._version_dir(version)
+            os.replace(str(temporary_dir), str(final_dir))
+            with self._lock:
+                if self._active_version() is not None:
+                    shutil.rmtree(str(final_dir), ignore_errors=True)
+                    raise ValueError('symbol store is already initialized')
+                self._meta['active'] = version
+                self._write_meta()
+            return hashlib.sha256(catalog_bytes).hexdigest()
+        except BaseException:
+            shutil.rmtree(str(temporary_dir), ignore_errors=True)
+            raise
+
+    def apply(self, build, catalog, delta, fetch):
+        """Install a new edition from a manifest and a literal file reader."""
+        _require_build(build)
+        if not isinstance(catalog, (bytes, bytearray, memoryview)):
+            raise ValueError('invalid symbol catalog')
+        if not callable(fetch):
+            raise ValueError('invalid delta fetch callback')
+        catalog_bytes = bytes(catalog)
+        target_build, target_cat = _catalog_identity(catalog_bytes)
+        if target_build != build:
+            raise SymbolDeltaIntegrityError(
+                'target catalog build identity mismatch')
+        normalized, range_sums = _validate_delta_manifest(delta)
+
+        target_digest = hashlib.sha256(catalog_bytes).hexdigest()
+        if normalized['target'] != target_digest:
+            raise ValueError('delta manifest is not bound to this catalog')
+
+        with self._lock:
+            active = self._active_version()
+            if active is None:
+                raise ValueError('symbol store has no active base version')
+            # Snapshots of the currently active edition may stay open during
+            # an install; only a snapshot pinning an already superseded
+            # edition blocks the next install (and therefore any fetch).
+            if any(version != active for version in self._refs):
+                raise RuntimeError(
+                    'cannot install while old-version snapshots are open')
+
+        base_dir = self._version_dir(active)
+        base_catalog_bytes = (base_dir / _STORE_CATALOG).read_bytes()
+        base_digest = hashlib.sha256(base_catalog_bytes).hexdigest()
+        if normalized['base'] != base_digest:
+            # A manifest built against another catalog is rejected before any
+            # fetch, even when the build name happens to be identical.
+            raise ValueError('delta manifest is not bound to the base catalog')
+        _base_build, base_cat = _catalog_identity(base_catalog_bytes)
+
+        if len(normalized['ranges']) != len(target_cat.lengths):
+            raise ValueError('delta range count does not match the catalog')
+        if len(target_cat.starts) > _DELTA_MAX_TARGET_RECORDS:
+            raise ValueError('delta describes too many target records')
+        for holder, (descriptors, length, count) in enumerate(zip(
+                normalized['ranges'], target_cat.lengths,
+                target_cat.counts)):
+            if range_sums[holder] != length:
+                raise SymbolDeltaIntegrityError(
+                    'delta range length total does not match the catalog')
+            if len(descriptors) != count:
+                raise SymbolDeltaIntegrityError(
+                    'delta record count does not match the catalog')
+
+        # Resolve and validate every copy reference against the base body.
+        # This reads only the local installed edition, never ``fetch``.
+        copy_placements = []
+        needed_refs = set()
+        for descriptors in normalized['ranges']:
+            for desc in descriptors:
+                if desc[0] == 'copy':
+                    needed_refs.add((desc[2], desc[3]))
+        base_record_at = {}
+        base_fd = os.open(str(base_dir / _STORE_BODY), os.O_RDONLY)
+        try:
+            for holder, (offset, length, digest, count) in enumerate(zip(
+                    base_cat.offsets, base_cat.lengths, base_cat.digests,
+                    base_cat.counts)):
+                wanted = {record_index for (range_index, record_index)
+                          in needed_refs if range_index == holder}
+                if not wanted:
+                    continue
+                chunk = os.pread(base_fd, length, offset)
+                if len(chunk) != length or \
+                        hashlib.sha256(chunk).digest() != digest:
+                    raise SymbolDeltaIntegrityError(
+                        'base range digest mismatch during install')
+                position = 0
+                for record_index in range(count):
+                    record_len = _delta_check_record(chunk, position)
+                    if record_index in wanted:
+                        base_record_at[(holder, record_index)] = (
+                            offset + position, record_len)
+                    position += record_len
+                if position != length:
+                    raise SymbolDeltaIntegrityError(
+                        'base range record tiling mismatch')
+        finally:
+            os.close(base_fd)
+        for reference in needed_refs:
+            if reference not in base_record_at:
+                raise ValueError('delta copy reference is out of range')
+
+        # Plan every target record's final offset in the new contiguous body.
+        target_body_size = sum(target_cat.lengths)
+        literal_placements = [[] for _ in normalized['literals']]
+        for holder, descriptors in enumerate(normalized['ranges']):
+            cursor = target_cat.offsets[holder]
+            for desc in descriptors:
+                kind, length = desc[0], desc[1]
+                if kind == 'copy':
+                    source_offset, source_length = base_record_at[
+                        (desc[2], desc[3])]
+                    if source_length != length:
+                        raise SymbolDeltaIntegrityError(
+                            'copy record length does not match its source')
+                    copy_placements.append(
+                        (source_offset, length, cursor))
+                else:
+                    # One literal may be referenced from several target
+                    # positions; every position must receive the same bytes.
+                    literal_placements[desc[2]].append(cursor)
+                cursor += length
+            if cursor != target_cat.offsets[holder] + target_cat.lengths[holder]:
+                raise SymbolDeltaIntegrityError(
+                    'target range cannot be composed from the delta')
+        if normalized['literals'] and \
+                any(not placements for placements in literal_placements):
+            raise ValueError('delta literal row is never placed')
+
+        token = hashlib.sha256(json.dumps(
+            normalized, sort_keys=True, separators=(',', ':')).encode(
+            'ascii')).hexdigest()
+        staging = self._staging_dir / token
+        # A different valid manifest supersedes any unfinished transfer;
+        # matching record offsets alone never counts as the same manifest.
+        for entry in self._staging_dir.iterdir():
+            if entry.name != token:
+                shutil.rmtree(str(entry), ignore_errors=True)
+        manifest_path = staging / _STORE_MANIFEST
+        if staging.exists():
+            try:
+                existing_manifest = manifest_path.read_bytes()
+            except OSError:
+                existing_manifest = b''
+            if existing_manifest != _encode_manifest(normalized):
+                shutil.rmtree(str(staging), ignore_errors=True)
+        staging.mkdir(exist_ok=True)
+        manifest_path.write_bytes(_encode_manifest(normalized))
+        body_path = staging / _STORE_BODY
+        state_path = staging / _STORE_STATE
+
+        if not body_path.exists() or body_path.stat().st_size != \
+                target_body_size:
+            # Pre-allocate the final body; unfilled holes never become active.
+            with open(body_path, 'wb') as stream:
+                stream.truncate(target_body_size)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if state_path.exists():
+                state_path.unlink()
+        if state_path.exists():
+            state_raw = state_path.read_bytes()
+            if len(state_raw) != len(_STORE_STATE_MAGIC) + 4 or \
+                    state_raw[:len(_STORE_STATE_MAGIC)] != _STORE_STATE_MAGIC:
+                state_path.unlink()
+        if not state_path.exists():
+            state_path.write_bytes(
+                _STORE_STATE_MAGIC + _STORE_DELTA_U32.pack(0))
+        completed = _STORE_DELTA_U32.unpack(
+            state_path.read_bytes()[len(_STORE_STATE_MAGIC):])[0]
+        if completed > len(normalized['literals']):
+            shutil.rmtree(str(staging), ignore_errors=True)
+            raise SymbolDeltaIntegrityError(
+                'resume state does not match the manifest')
+
+        new_fd = os.open(str(body_path), os.O_RDWR)
+        try:
+            # Copy records are local and idempotent; re-lay them on every
+            # attempt so a partial staging body always converges.
+            base_fd = os.open(str(base_dir / _STORE_BODY), os.O_RDONLY)
+            try:
+                for source_offset, length, target_offset in copy_placements:
+                    record = os.pread(base_fd, length, source_offset)
+                    if len(record) != length:
+                        raise SymbolDeltaIntegrityError(
+                            'short base record read during install')
+                    _delta_check_record(record, 0)
+                    _pwrite_all(new_fd, record, target_offset)
+            finally:
+                os.close(base_fd)
+
+            # Literals verified by a previous attempt already sit durably at
+            # their target placements in the staging body (same inode, so
+            # their bytes are shared with the future active version).  Re-lay
+            # repeated placements and verify the saved bytes against the
+            # manifest digest without any fetch; a damaged staging body
+            # invalidates the resume state and restarts the transfer.
+            for index in range(completed):
+                _literal_offset, length, digest_hex = \
+                    normalized['literals'][index]
+                first_placement = literal_placements[index][0]
+                record = os.pread(new_fd, length, first_placement)
+                if len(record) != length or \
+                        hashlib.sha256(record).hexdigest() != digest_hex:
+                    state_path.write_bytes(
+                        _STORE_STATE_MAGIC + _STORE_DELTA_U32.pack(0))
+                    completed = 0
+                    break
+                for target_offset in literal_placements[index][1:]:
+                    _pwrite_all(new_fd, record, target_offset)
+
+            if completed:
+                os.fsync(new_fd)
+
+            # Fetch, verify and durably store each not-yet-saved literal.
+            for index, (literal_offset, length,
+                        digest_hex) in enumerate(normalized['literals']):
+                if index < completed:
+                    continue
+                record = _delta_read_full(
+                    fetch, literal_offset, length, 'delta literal')
+                _delta_check_record(record, 0)
+                if hashlib.sha256(record).hexdigest() != digest_hex:
+                    raise SymbolDeltaIntegrityError(
+                        'delta literal digest mismatch')
+                for target_offset in literal_placements[index]:
+                    _pwrite_all(new_fd, record, target_offset)
+                os.fsync(new_fd)
+                # The state byte lands only after the record itself is
+                # durable, so a killed process resumes past it for good.
+                state_path.write_bytes(
+                    _STORE_STATE_MAGIC + _STORE_DELTA_U32.pack(index + 1))
+
+            # Whole-edition verification before anything becomes active.
+            for offset, length, digest, count in zip(
+                    target_cat.offsets, target_cat.lengths,
+                    target_cat.digests, target_cat.counts):
+                chunk = os.pread(new_fd, length, offset)
+                if len(chunk) != length:
+                    raise SymbolDeltaIntegrityError(
+                        'short assembled target range')
+                if hashlib.sha256(chunk).digest() != digest:
+                    raise SymbolDeltaIntegrityError(
+                        'assembled target range digest mismatch')
+                for _ in _delta_iter_records(chunk, count):
+                    pass
+        finally:
+            os.close(new_fd)
+
+        new_version = 'v-' + target_digest[:16]
+        new_version_dir = Path(tempfile.mkdtemp(
+            prefix='.install-', dir=str(self._versions_dir)))
+        try:
+            catalog_path = new_version_dir / _STORE_CATALOG
+            catalog_path.write_bytes(catalog_bytes)
+            catalog_fd = os.open(str(catalog_path), os.O_RDONLY)
+            try:
+                os.fsync(catalog_fd)
+            finally:
+                os.close(catalog_fd)
+            try:
+                os.link(str(body_path),
+                        str(new_version_dir / _STORE_BODY))
+            except OSError:
+                # Same-filesystem hard links are expected; a copy fallback
+                # stays correct even if the platform refused the link.
+                shutil.copyfile(str(body_path),
+                                str(new_version_dir / _STORE_BODY))
+            directory_fd = os.open(str(new_version_dir), os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+            final_dir = self._version_dir(new_version)
+            if final_dir.exists():
+                # Re-installing an identical target catalog is idempotent:
+                # the verified edition is already on disk, so drop the fresh
+                # build and keep the existing version directory.
+                shutil.rmtree(str(new_version_dir), ignore_errors=True)
+            else:
+                os.replace(str(new_version_dir), str(final_dir))
+            with self._lock:
+                previous_version = self._active_version()
+                self._meta['active'] = new_version
+                self._write_meta()
+        except BaseException:
+            shutil.rmtree(str(new_version_dir), ignore_errors=True)
+            raise
+
+        # The staging copy is now redundant; the active body is the hard
+        # link.  The superseded edition is reclaimed only when no snapshot
+        # pins it (the install-start check guarantees none are open).
+        shutil.rmtree(str(staging), ignore_errors=True)
+        if previous_version != new_version and \
+                previous_version not in self._refs:
+            shutil.rmtree(str(self._version_dir(previous_version)),
+                          ignore_errors=True)
+        return target_digest
